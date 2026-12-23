@@ -1,0 +1,22 @@
+# Build & NuGet artifacts
+bin/
+obj/
+dist/
+nuget/
+*.zip
+*.nupkg
+
+# User runtime state & private data
+config.json
+actor_index.json
+baomihua_path.txt
+*.log
+.bmh_write_test_*
+
+# IDE / OS
+.vs/
+.vscode/
+*.user
+*.suo
+Thumbs.db
+Desktop.ini

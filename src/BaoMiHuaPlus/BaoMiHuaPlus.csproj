@@ -1,0 +1,65 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net8.0</TargetFramework>
+    <PlatformTarget>x64</PlatformTarget>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
+    <LangVersion>latest</LangVersion>
+    <OutputPath>..\..\dist\</OutputPath>
+    <AppendTargetFrameworkToOutputPath>false</AppendTargetFrameworkToOutputPath>
+    <AppendRuntimeIdentifierToOutputPath>false</AppendRuntimeIdentifierToOutputPath>
+    <CopyLocalLockFileAssemblies>true</CopyLocalLockFileAssemblies>
+    <BaoMiHuaDir Condition="'$(BaoMiHuaDir)' == '' and Exists('C:\Program Files\Netease\BaoMiHua\BaoMiHua.dll')">C:\Program Files\Netease\BaoMiHua</BaoMiHuaDir>
+    <BaoMiHuaDir Condition="'$(BaoMiHuaDir)' == '' and Exists('D:\Netease\BaoMiHua\BaoMiHua.dll')">D:\Netease\BaoMiHua</BaoMiHuaDir>
+    <BaoMiHuaDir Condition="'$(BaoMiHuaDir)' == ''">C:\Program Files\Netease\BaoMiHua</BaoMiHuaDir>
+    <NoWarn>$(NoWarn);CA1416</NoWarn>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <PackageReference Include="Lib.Harmony" Version="2.3.6" />
+  </ItemGroup>
+
+  <ItemGroup>
+    <Reference Include="BaoMiHua">
+      <HintPath>$(BaoMiHuaDir)\BaoMiHua.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="BaoMiHua.Core">
+      <HintPath>$(BaoMiHuaDir)\BaoMiHua.Core.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Microsoft.WinUI">
+      <HintPath>$(BaoMiHuaDir)\Microsoft.WinUI.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Microsoft.Windows.SDK.NET">
+      <HintPath>$(BaoMiHuaDir)\Microsoft.Windows.SDK.NET.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="WinRT.Runtime">
+      <HintPath>$(BaoMiHuaDir)\WinRT.Runtime.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Microsoft.InteractiveExperiences.Projection">
+      <HintPath>$(BaoMiHuaDir)\Microsoft.InteractiveExperiences.Projection.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="CommunityToolkit.Mvvm">
+      <HintPath>$(BaoMiHuaDir)\CommunityToolkit.Mvvm.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Microsoft.Extensions.DependencyInjection.Abstractions">
+      <HintPath>$(BaoMiHuaDir)\Microsoft.Extensions.DependencyInjection.Abstractions.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="Newtonsoft.Json">
+      <HintPath>$(BaoMiHuaDir)\Newtonsoft.Json.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+    <Reference Include="WinUIEx">
+      <HintPath>$(BaoMiHuaDir)\WinUIEx.dll</HintPath>
+      <Private>false</Private>
+    </Reference>
+  </ItemGroup>
+</Project>
