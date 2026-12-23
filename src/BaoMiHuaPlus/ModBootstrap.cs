@@ -1,5 +1,6 @@
 using System.Reflection;
 using BaoMiHuaPlus.Patches;
+using BaoMiHuaPlus.Services;
 using HarmonyLib;
 
 namespace BaoMiHuaPlus;
@@ -14,7 +15,8 @@ public static class ModBootstrap
         try
         {
             var entry = Assembly.GetEntryAssembly();
-            ModLog.Info($"EntryAssembly={entry?.GetName().Name ?? "(null)"} v{entry?.GetName().Version}");
+            var (hostShort, hostFull) = ModMetadata.GetBaoMiHuaVersion();
+            ModLog.Info($"BaoMiHuaPlus v{ModMetadata.PluginVersion} | Entry={entry?.GetName().Name ?? "(null)"} | Host={hostShort} ({hostFull})");
 
             var existing = AppDomain.CurrentDomain.GetAssemblies()
                 .FirstOrDefault(a => string.Equals(a.GetName().Name, "BaoMiHua", StringComparison.OrdinalIgnoreCase));
@@ -55,8 +57,14 @@ public static class ModBootstrap
             PosterWallPatches.Install(HarmonyInstance);
             ActorFilmographyPatches.Install(HarmonyInstance);
             SettingsUiPatches.Install(HarmonyInstance);
+            UpdateBannerPatches.Install(HarmonyInstance);
 
-            ModLog.Info("All BaoMiHuaPlus patches installed successfully.");
+            UpdateService.RecordStartupHealthState();
+
+            // Fallback timer in case ShellPage failed to hook on a newer BaoMiHua version
+            UpdateService.ScheduleStartupCheck(PatchHealthTracker.HasCriticalUiFailure ? 5000 : 8000);
+
+            ModLog.Info($"All BaoMiHuaPlus patches processed. {PatchHealthTracker.BuildCompactSummary()}");
         }
         catch (Exception ex)
         {

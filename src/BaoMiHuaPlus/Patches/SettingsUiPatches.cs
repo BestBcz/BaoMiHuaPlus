@@ -1,11 +1,12 @@
 using System.Diagnostics;
 using System.Reflection;
+using System.Text;
+using System.Text.Json;
 using BaoMiHuaPlus.Helpers;
 using BaoMiHuaPlus.Services;
 using Filmly;
 using Filmly.Views;
 using HarmonyLib;
-using Microsoft.UI;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
@@ -20,17 +21,18 @@ public static class SettingsUiPatches
     private static readonly FieldInfo? F_ScrollViewer = AccessTools.Field(typeof(SettingsPage), "Mm");
     private static readonly FieldInfo? F_AboutExpander = AccessTools.Field(typeof(SettingsPage), "Mr");
     private static readonly FieldInfo? F_HwAccelSwitch = AccessTools.Field(typeof(SettingsPage), "MT");
+    private static readonly FieldInfo? F_AiCardBorder = AccessTools.Field(typeof(SettingsPage), "Ms");
 
     public static void Install(Harmony harmony)
     {
         var ctor = AccessTools.Constructor(typeof(SettingsPage), Type.EmptyTypes);
         if (ctor == null)
         {
-            ModLog.Warn("SettingsUiPatches: SettingsPage..ctor not found");
+            PatchHealthTracker.Record("settings_ui", "设置页增强面板", false, "SettingsPage..ctor not found", criticalUi: true);
             return;
         }
         harmony.Patch(ctor, postfix: new HarmonyMethod(typeof(SettingsUiPatches), nameof(PostfixSettingsPageCtor)));
-        ModLog.Info("SettingsUiPatches: hooked SettingsPage..ctor");
+        PatchHealthTracker.Record("settings_ui", "设置页增强面板", true, criticalUi: true);
     }
 
     private static void PostfixSettingsPageCtor(SettingsPage __instance)
@@ -48,17 +50,18 @@ public static class SettingsUiPatches
                     return;
                 }
 
-                // Prevent duplicate injection
                 if (host.Children.OfType<FrameworkElement>().Any(e => e.Name == "BaoMiHuaPlusSettingsPanel"))
                 {
                     injected = true;
                     return;
                 }
 
-                var panel = BuildModSettingsPanel(__instance);
+                var nativeExpander = F_AboutExpander?.GetValue(__instance) as Expander;
+                var nativeCardBorder = F_AiCardBorder?.GetValue(__instance) as Border;
+                var panel = BuildModSettingsPanel(__instance, host, nativeExpander, nativeCardBorder);
                 host.Children.Add(panel);
                 injected = true;
-                ModLog.Info($"SettingsUiPatches: injected BaoMiHua+ settings panel into {host.GetType().Name} (name='{host.Name}', children={host.Children.Count}, margin={host.Margin})");
+                ModLog.Info($"SettingsUiPatches: injected native collapsible BaoMiHua+ panel (children={host.Children.Count})");
             }
             catch (Exception ex)
             {
@@ -71,7 +74,6 @@ public static class SettingsUiPatches
     {
         var sv = F_ScrollViewer?.GetValue(page) as ScrollViewer;
 
-        // 1. Walk UP from a known visible settings control (MT=硬件加速 / Mr=建议反馈) to find the top-level vertical StackPanel inside Mm
         DependencyObject? anchor = (F_AboutExpander?.GetValue(page) as DependencyObject)
                                 ?? (F_HwAccelSwitch?.GetValue(page) as DependencyObject);
         if (anchor != null)
@@ -86,13 +88,9 @@ public static class SettingsUiPatches
                 }
                 cur = VisualTreeHelper.GetParent(cur);
             }
-            if (topVerticalSp != null)
-            {
-                return topVerticalSp;
-            }
+            if (topVerticalSp != null) return topVerticalSp;
         }
 
-        // 2. Fallback: direct Mm.Content inspection
         if (sv != null)
         {
             if (sv.Content is StackPanel sp) return sp;
@@ -115,61 +113,635 @@ public static class SettingsUiPatches
         return null;
     }
 
-    private static UIElement BuildModSettingsPanel(SettingsPage page)
+    private static TextBlock? FindNativeSectionHeaderSample(StackPanel host)
+    {
+        // Native section titles ("AI 功能扩展", "账号及反馈", "关于") are direct TextBlock children of the host StackPanel
+        for (int i = host.Children.Count - 1; i >= 0; i--)
+        {
+            if (host.Children[i] is TextBlock tb && !string.IsNullOrWhiteSpace(tb.Text) && tb.FontSize >= 14 && tb.FontSize <= 22)
+            {
+                return tb;
+            }
+        }
+        return null;
+    }
+
+    private static UIElement BuildModSettingsPanel(
+        SettingsPage page,
+        StackPanel host,
+        Expander? nativeExpander,
+        Border? nativeCardBorder)
     {
         var cfg = ModConfig.Current;
+        var secondaryBrush = UpdateUiHelper.TryGetThemeBrush("TextFillColorSecondaryBrush");
+        var tertiaryBrush = UpdateUiHelper.TryGetThemeBrush("TextFillColorTertiaryBrush") ?? secondaryBrush;
+        var dividerBrush = UpdateUiHelper.TryGetThemeBrush("DividerStrokeColorDefaultBrush")
+                        ?? UpdateUiHelper.TryGetThemeBrush("CardStrokeColorDefaultBrush")
+                        ?? new SolidColorBrush(Color.FromArgb(26, 128, 128, 128));
+        var cardBg = nativeExpander?.Background
+                  ?? nativeCardBorder?.Background
+                  ?? UpdateUiHelper.TryGetThemeBrush("CardBackgroundFillColorDefaultBrush");
+        var cardBorder = nativeExpander?.BorderBrush
+                      ?? nativeCardBorder?.BorderBrush
+                      ?? UpdateUiHelper.TryGetThemeBrush("CardStrokeColorDefaultBrush");
+        var subtleBg = UpdateUiHelper.TryGetThemeBrush("SubtleFillColorSecondaryBrush")
+                    ?? UpdateUiHelper.TryGetThemeBrush("ControlFillColorSecondaryBrush")
+                    ?? new SolidColorBrush(Color.FromArgb(18, 128, 128, 128));
+        var accentBrush = UpdateUiHelper.TryGetThemeBrush("AccentTextFillColorPrimaryBrush")
+                       ?? UpdateUiHelper.TryGetThemeBrush("SystemAccentColorBrush")
+                       ?? new SolidColorBrush(Color.FromArgb(255, 0, 103, 192));
+        var accentButtonStyle = UpdateUiHelper.TryGetThemeStyle("AccentButtonStyle");
 
         var container = new StackPanel
         {
             Name = "BaoMiHuaPlusSettingsPanel",
-            Spacing = 12,
-            Margin = new Thickness(0, 24, 0, 32)
+            Spacing = 8,
+            Margin = new Thickness(0, 20, 0, 32),
+            HorizontalAlignment = HorizontalAlignment.Stretch
         };
 
-        // Section header
-        container.Children.Add(new TextBlock
+        // === Section header matching native "AI 功能扩展" / "账号及反馈" / "关于" ===
+        var sampleHeader = FindNativeSectionHeaderSample(host);
+        var sectionHeader = new TextBlock
         {
-            Text = "BaoMiHua+ 增强设置",
-            FontSize = 18,
-            FontWeight = FontWeights.SemiBold,
-            Margin = new Thickness(0, 0, 0, 4)
+            Text = "扩展插件",
+            FontSize = sampleHeader?.FontSize ?? 15,
+            FontWeight = sampleHeader?.FontWeight ?? FontWeights.Normal,
+            Margin = new Thickness(0, 4, 0, 4)
+        };
+        if (sampleHeader?.Foreground != null) sectionHeader.Foreground = sampleHeader.Foreground;
+        container.Children.Add(sectionHeader);
+
+        // === Native-matched collapsible Expander (collapsed by default) ===
+        var expander = new Expander
+        {
+            IsExpanded = false,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Padding = new Thickness(20, 14, 20, 18)
+        };
+        if (nativeExpander?.Style != null) expander.Style = nativeExpander.Style;
+        if (cardBg != null) expander.Background = cardBg;
+        if (cardBorder != null) expander.BorderBrush = cardBorder;
+        if (nativeExpander != null)
+        {
+            expander.BorderThickness = nativeExpander.BorderThickness;
+            expander.CornerRadius = nativeExpander.CornerRadius;
+            expander.MinHeight = nativeExpander.MinHeight;
+        }
+        else
+        {
+            expander.BorderThickness = new Thickness(1);
+            expander.CornerRadius = new CornerRadius(4);
+            expander.MinHeight = 64;
+        }
+
+        // --- Expander Header (matches native "网易爆米花 / 版本 1.2.6" row) ---
+        var headerGrid = new Grid
+        {
+            ColumnSpacing = 14,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            Padding = new Thickness(0, 6, 4, 6)
+        };
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var headerIcon = new FontIcon
+        {
+            Glyph = "\uE9D9",
+            FontSize = 20,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(2, 0, 0, 0)
+        };
+        if (accentBrush != null) headerIcon.Foreground = accentBrush;
+        Grid.SetColumn(headerIcon, 0);
+        headerGrid.Children.Add(headerIcon);
+
+        var headerMid = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
+        var titleRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        titleRow.Children.Add(new TextBlock
+        {
+            Text = "BaoMiHua+ 增强插件",
+            FontSize = 14,
+            FontWeight = FontWeights.Medium,
+            VerticalAlignment = VerticalAlignment.Center
         });
 
-        // Main card
-        var card = new Border
+        var versionPill = new Border
         {
-            CornerRadius = new CornerRadius(6),
-            BorderThickness = new Thickness(1),
-            BorderBrush = new SolidColorBrush(Color.FromArgb(40, 128, 128, 128)),
-            Background = new SolidColorBrush(Color.FromArgb(18, 128, 128, 128)),
-            Padding = new Thickness(18, 16, 18, 16)
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(6, 1, 6, 2),
+            Background = subtleBg,
+            VerticalAlignment = VerticalAlignment.Center,
+            Child = new TextBlock
+            {
+                Text = $"v{ModMetadata.PluginVersion}",
+                FontSize = 11,
+                Foreground = secondaryBrush ?? new SolidColorBrush(Color.FromArgb(180, 128, 128, 128))
+            }
+        };
+        titleRow.Children.Add(versionPill);
+
+        var headerBadgeText = new TextBlock
+        {
+            FontSize = 11,
+            FontWeight = FontWeights.SemiBold,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        var headerBadge = new Border
+        {
+            CornerRadius = new CornerRadius(4),
+            Padding = new Thickness(7, 1, 7, 2),
+            VerticalAlignment = VerticalAlignment.Center,
+            Visibility = Visibility.Collapsed,
+            Child = headerBadgeText
+        };
+        titleRow.Children.Add(headerBadge);
+
+        var headerSummaryText = new TextBlock
+        {
+            FontSize = 12,
+            TextWrapping = TextWrapping.NoWrap,
+            TextTrimming = TextTrimming.CharacterEllipsis
+        };
+        if (secondaryBrush != null) headerSummaryText.Foreground = secondaryBrush;
+        else headerSummaryText.Opacity = 0.72;
+
+        headerMid.Children.Add(titleRow);
+        headerMid.Children.Add(headerSummaryText);
+        Grid.SetColumn(headerMid, 1);
+        headerGrid.Children.Add(headerMid);
+
+        var expandHintText = new TextBlock
+        {
+            Text = "展开设置",
+            FontSize = 12,
+            VerticalAlignment = VerticalAlignment.Center,
+            Margin = new Thickness(8, 0, 2, 0)
+        };
+        if (tertiaryBrush != null) expandHintText.Foreground = tertiaryBrush;
+        else expandHintText.Opacity = 0.6;
+        Grid.SetColumn(expandHintText, 2);
+        headerGrid.Children.Add(expandHintText);
+
+        expander.Header = headerGrid;
+        expander.Expanding += (_, _) => expandHintText.Text = "收起";
+        expander.Collapsed += (_, _) => expandHintText.Text = "展开设置";
+
+        // --- Expander Body ---
+        var body = new StackPanel { Spacing = 14, HorizontalAlignment = HorizontalAlignment.Stretch };
+
+        void RefreshHeaderSummary()
+        {
+            var snap = UpdateService.CurrentSnapshot;
+            string dirLabel = string.IsNullOrEmpty(cfg.CacheDirectory) ? "默认" : "自定义";
+            string poolLabel = cfg.EnableBaiduStreamPool ? "流池开" : "流池关";
+            headerSummaryText.Text = $"缓存目录：{dirLabel} · 预缓冲 {cfg.MaxBufferSeconds}s · {poolLabel} · {snap.PatchSummary}";
+
+            if (!string.IsNullOrEmpty(snap.PendingStagedVersion))
+            {
+                headerBadge.Visibility = Visibility.Visible;
+                headerBadge.Background = new SolidColorBrush(Color.FromArgb(32, 16, 124, 16));
+                headerBadgeText.Foreground = new SolidColorBrush(Color.FromArgb(255, 16, 124, 16));
+                headerBadgeText.Text = $"待重启更新 v{snap.PendingStagedVersion}";
+            }
+            else if (snap.HasUpdate && !snap.IsDismissed && snap.Latest != null)
+            {
+                headerBadge.Visibility = Visibility.Visible;
+                headerBadge.Background = new SolidColorBrush(Color.FromArgb(28, 0, 103, 192));
+                headerBadgeText.Foreground = accentBrush;
+                headerBadgeText.Text = $"有新版本 v{snap.Latest.Version}";
+            }
+            else if (snap.PatchDegraded || !snap.CurrentSupportsBaoMiHua)
+            {
+                headerBadge.Visibility = Visibility.Visible;
+                headerBadge.Background = new SolidColorBrush(Color.FromArgb(34, 216, 122, 0));
+                headerBadgeText.Foreground = new SolidColorBrush(Color.FromArgb(255, 186, 98, 0));
+                headerBadgeText.Text = snap.PatchDegraded ? "部分补丁待适配" : "爆米花已升级";
+            }
+            else
+            {
+                headerBadge.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        // ============================================================
+        // 1. Version, Compatibility & Auto-Update section
+        // ============================================================
+        var updateSection = new StackPanel { Spacing = 10 };
+
+        var verRow = new Grid { ColumnSpacing = 12 };
+        verRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        verRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var verLeft = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
+        var verTitleText = new TextBlock
+        {
+            Text = "版本与自动更新",
+            FontSize = 14,
+            FontWeight = FontWeights.Medium
+        };
+        var verMetaText = new TextBlock
+        {
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap
+        };
+        if (secondaryBrush != null) verMetaText.Foreground = secondaryBrush;
+        else verMetaText.Opacity = 0.72;
+
+        verLeft.Children.Add(verTitleText);
+        verLeft.Children.Add(verMetaText);
+        Grid.SetColumn(verLeft, 0);
+        verRow.Children.Add(verLeft);
+
+        var verButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        var btnCheckUpdate = new Button { Content = "检查更新" };
+        var btnOpenRepo = new Button { Content = "打开发布页" };
+        btnOpenRepo.Click += (_, _) => UpdateService.OpenReleasePage(UpdateService.CurrentSnapshot.Latest?.ReleaseUrl);
+        verButtons.Children.Add(btnCheckUpdate);
+        verButtons.Children.Add(btnOpenRepo);
+        Grid.SetColumn(verButtons, 1);
+        verRow.Children.Add(verButtons);
+        updateSection.Children.Add(verRow);
+
+        // Dynamic update status callout (hidden unless actionable / message)
+        var updateStatusInfoBar = new InfoBar
+        {
+            IsOpen = false,
+            IsClosable = false,
+            Visibility = Visibility.Collapsed,
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        var updateProgressBar = new ProgressBar
+        {
+            Visibility = Visibility.Collapsed,
+            Minimum = 0,
+            Maximum = 100,
+            Height = 3,
+            Margin = new Thickness(0, 0, 0, 8)
+        };
+        var updateActionRow = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            Margin = new Thickness(0, 0, 0, 10),
+            Visibility = Visibility.Collapsed
+        };
+        var btnUpdateNow = new Button { Content = "立即更新并重启" };
+        if (accentButtonStyle != null) btnUpdateNow.Style = accentButtonStyle;
+        var btnUpdateNextLaunch = new Button { Content = "下载并下次启动生效" };
+        var btnViewNotes = new Button { Content = "查看更新日志" };
+        var btnIgnoreVer = new Button { Content = "忽略此版本" };
+        updateActionRow.Children.Add(btnUpdateNow);
+        updateActionRow.Children.Add(btnUpdateNextLaunch);
+        updateActionRow.Children.Add(btnViewNotes);
+        updateActionRow.Children.Add(btnIgnoreVer);
+
+        var updateBarBody = new StackPanel { Spacing = 6 };
+        updateBarBody.Children.Add(updateProgressBar);
+        updateBarBody.Children.Add(updateActionRow);
+        updateStatusInfoBar.Content = updateBarBody;
+        updateSection.Children.Add(updateStatusInfoBar);
+
+        bool updateBusy = false;
+
+        void RefreshUpdateUi(UpdateCheckSnapshot snap)
+        {
+            RefreshHeaderSummary();
+
+            var patchDetails = string.Join("\n", PatchHealthTracker.GetSnapshot().Select(p =>
+                $"{(p.Ok ? "✓" : "✗")} {p.DisplayName}{(string.IsNullOrEmpty(p.Detail) ? "" : $" ({p.Detail})")}"));
+            ToolTipService.SetToolTip(verMetaText,
+                $"插件版本：v{snap.CurrentPluginVersion}\n爆米花构建：{snap.CurrentBaoMiHuaFullVersion}\n支持爆米花：{string.Join(", ", ModMetadata.SupportedBaoMiHuaVersions)}\n\n补丁状态：\n{patchDetails}");
+
+            verMetaText.Text = $"插件 v{snap.CurrentPluginVersion} · 爆米花 v{snap.CurrentBaoMiHuaShortVersion} · {snap.PatchSummary} · 上次检查：{UpdateService.FormatLastChecked(snap.CheckedAtUnixMs)}";
+
+            if (updateBusy) return;
+
+            btnCheckUpdate.IsEnabled = snap.Status != UpdateStatusKind.Checking;
+            btnCheckUpdate.Content = snap.Status == UpdateStatusKind.Checking ? "检查中..." : "检查更新";
+
+            if (!string.IsNullOrEmpty(snap.PendingStagedVersion))
+            {
+                updateStatusInfoBar.Severity = InfoBarSeverity.Success;
+                updateStatusInfoBar.Title = $"新版本 v{snap.PendingStagedVersion} 已下载并校验完成";
+                updateStatusInfoBar.Message = "点击「立即重启并更新」即可生效，或等待下次打开爆米花时自动完成替换。";
+                btnUpdateNow.Content = "立即重启并更新";
+                btnUpdateNow.Visibility = Visibility.Visible;
+                btnUpdateNextLaunch.Visibility = Visibility.Collapsed;
+                btnViewNotes.Visibility = snap.Latest != null ? Visibility.Visible : Visibility.Collapsed;
+                btnIgnoreVer.Visibility = Visibility.Collapsed;
+                updateActionRow.Visibility = Visibility.Visible;
+                updateProgressBar.Visibility = Visibility.Collapsed;
+                updateStatusInfoBar.Visibility = Visibility.Visible;
+                updateStatusInfoBar.IsOpen = true;
+            }
+            else if (snap.HasUpdate && snap.Latest != null)
+            {
+                string compatTag = snap.Latest.SupportedBaoMiHuaVersions.Count > 0
+                    ? (snap.LatestSupportsBaoMiHua
+                        ? $"已适配当前爆米花 v{snap.CurrentBaoMiHuaShortVersion}"
+                        : $"适配爆米花 {string.Join("/", snap.Latest.SupportedBaoMiHuaVersions)}")
+                    : "通用增强更新";
+                updateStatusInfoBar.Severity = snap.PatchDegraded ? InfoBarSeverity.Warning : InfoBarSeverity.Informational;
+                updateStatusInfoBar.Title = $"发现新版本 v{snap.Latest.Version}（{compatTag}）";
+                updateStatusInfoBar.Message = snap.IsDismissed
+                    ? "你此前已忽略此版本的顶部提醒，仍可随时在此更新。"
+                    : (snap.Latest.CanInstall
+                        ? "已提供 SHA-256 校验包，支持一键重启更新或下载后下次启动自动生效（保留所有个人配置）。"
+                        : "此版本未附带校验包，请点击前往发布页手动下载。");
+                btnUpdateNow.Content = snap.Latest.CanInstall ? "立即更新并重启" : "前往发布页下载";
+                btnUpdateNow.Visibility = Visibility.Visible;
+                btnUpdateNextLaunch.Visibility = snap.Latest.CanInstall ? Visibility.Visible : Visibility.Collapsed;
+                btnViewNotes.Visibility = Visibility.Visible;
+                btnIgnoreVer.Visibility = snap.IsDismissed ? Visibility.Collapsed : Visibility.Visible;
+                updateActionRow.Visibility = Visibility.Visible;
+                updateProgressBar.Visibility = Visibility.Collapsed;
+                updateStatusInfoBar.Visibility = Visibility.Visible;
+                updateStatusInfoBar.IsOpen = true;
+            }
+            else if (snap.PatchDegraded || !snap.CurrentSupportsBaoMiHua)
+            {
+                updateStatusInfoBar.Severity = InfoBarSeverity.Warning;
+                updateStatusInfoBar.Title = snap.PatchDegraded
+                    ? $"检测到补丁未完全生效（{snap.FailedPatchList}）"
+                    : $"爆米花版本 v{snap.CurrentBaoMiHuaShortVersion} 超出当前插件已验证范围";
+                updateStatusInfoBar.Message = "当前暂未检测到更新的插件版本，建议关注 GitHub Releases 获取适配更新。";
+                updateActionRow.Visibility = Visibility.Collapsed;
+                updateProgressBar.Visibility = Visibility.Collapsed;
+                updateStatusInfoBar.Visibility = Visibility.Visible;
+                updateStatusInfoBar.IsOpen = true;
+            }
+            else if (snap.Status == UpdateStatusKind.Error || snap.Status == UpdateStatusKind.RateLimited)
+            {
+                updateStatusInfoBar.Severity = InfoBarSeverity.Warning;
+                updateStatusInfoBar.Title = snap.Status == UpdateStatusKind.RateLimited ? "GitHub 暂时限流" : "更新检查未完成";
+                updateStatusInfoBar.Message = string.IsNullOrEmpty(snap.ErrorMessage) ? snap.StatusMessage : snap.ErrorMessage;
+                updateActionRow.Visibility = Visibility.Collapsed;
+                updateProgressBar.Visibility = Visibility.Collapsed;
+                updateStatusInfoBar.Visibility = Visibility.Visible;
+                updateStatusInfoBar.IsOpen = true;
+            }
+            else
+            {
+                updateStatusInfoBar.IsOpen = false;
+                updateStatusInfoBar.Visibility = Visibility.Collapsed;
+            }
+        }
+
+        async Task ExecuteUpdateDownloadAsync(bool restartNow)
+        {
+            var snap = UpdateService.CurrentSnapshot;
+            if (!string.IsNullOrEmpty(snap.PendingStagedVersion))
+            {
+                if (restartNow)
+                {
+                    var (okL, msgL) = UpdateService.LaunchDetachedUpdaterAndExit(relaunchAfterApply: true);
+                    if (!okL) await UpdateUiHelper.ShowSimpleDialogAsync(page.XamlRoot, "启动更新失败", msgL);
+                }
+                return;
+            }
+            if (snap.Latest == null) return;
+            if (!snap.Latest.CanInstall)
+            {
+                UpdateService.OpenReleasePage(snap.Latest.ReleaseUrl);
+                return;
+            }
+
+            updateBusy = true;
+            btnCheckUpdate.IsEnabled = false;
+            btnUpdateNow.IsEnabled = false;
+            btnUpdateNextLaunch.IsEnabled = false;
+            btnIgnoreVer.IsEnabled = false;
+            updateProgressBar.Visibility = Visibility.Visible;
+            updateProgressBar.IsIndeterminate = true;
+            updateStatusInfoBar.Visibility = Visibility.Visible;
+            updateStatusInfoBar.IsOpen = true;
+            updateStatusInfoBar.Severity = InfoBarSeverity.Informational;
+            updateStatusInfoBar.Title = $"正在准备 BaoMiHua+ v{snap.Latest.Version}";
+            updateStatusInfoBar.Message = "正在连接 GitHub 下载安装包...";
+
+            var (ok, message, _) = await UpdateService.DownloadAndStageUpdateAsync(
+                snap.Latest,
+                (text, pct) =>
+                {
+                    page.DispatcherQueue?.TryEnqueue(() =>
+                    {
+                        updateStatusInfoBar.Message = text;
+                        if (pct.HasValue)
+                        {
+                            updateProgressBar.IsIndeterminate = false;
+                            updateProgressBar.Value = pct.Value * 100.0;
+                        }
+                        else
+                        {
+                            updateProgressBar.IsIndeterminate = true;
+                        }
+                    });
+                });
+
+            updateBusy = false;
+            btnCheckUpdate.IsEnabled = true;
+            btnUpdateNow.IsEnabled = true;
+            btnUpdateNextLaunch.IsEnabled = true;
+            btnIgnoreVer.IsEnabled = true;
+            updateProgressBar.Visibility = Visibility.Collapsed;
+
+            if (!ok)
+            {
+                updateStatusInfoBar.Severity = InfoBarSeverity.Error;
+                updateStatusInfoBar.Title = "更新下载失败";
+                updateStatusInfoBar.Message = message;
+                return;
+            }
+
+            if (restartNow)
+            {
+                updateStatusInfoBar.Severity = InfoBarSeverity.Success;
+                updateStatusInfoBar.Title = "正在重启并应用更新...";
+                updateStatusInfoBar.Message = "网易爆米花将自动关闭、替换文件并重新启动。";
+                var (okL, msgL) = UpdateService.LaunchDetachedUpdaterAndExit(relaunchAfterApply: true);
+                if (!okL)
+                {
+                    updateStatusInfoBar.Severity = InfoBarSeverity.Warning;
+                    updateStatusInfoBar.Title = "未能自动重启";
+                    updateStatusInfoBar.Message = msgL;
+                }
+            }
+            else
+            {
+                RefreshUpdateUi(UpdateService.CurrentSnapshot);
+            }
+        }
+
+        btnCheckUpdate.Click += async (_, _) =>
+        {
+            btnCheckUpdate.IsEnabled = false;
+            btnCheckUpdate.Content = "检查中...";
+            var snap = await UpdateService.CheckForUpdatesAsync(force: true);
+            RefreshUpdateUi(snap);
+            if (snap.Status == UpdateStatusKind.Current && !snap.PatchDegraded && snap.CurrentSupportsBaoMiHua)
+            {
+                updateStatusInfoBar.Severity = InfoBarSeverity.Success;
+                updateStatusInfoBar.Title = $"当前已是最新版本 v{snap.CurrentPluginVersion}";
+                updateStatusInfoBar.Message = $"与当前网易爆米花 v{snap.CurrentBaoMiHuaShortVersion} 兼容正常。";
+                updateActionRow.Visibility = Visibility.Collapsed;
+                updateStatusInfoBar.Visibility = Visibility.Visible;
+                updateStatusInfoBar.IsOpen = true;
+            }
+        };
+        btnUpdateNow.Click += async (_, _) => await ExecuteUpdateDownloadAsync(restartNow: true);
+        btnUpdateNextLaunch.Click += async (_, _) => await ExecuteUpdateDownloadAsync(restartNow: false);
+        btnViewNotes.Click += async (_, _) => await UpdateUiHelper.ShowReleaseNotesDialogAsync(page.XamlRoot, UpdateService.CurrentSnapshot);
+        btnIgnoreVer.Click += (_, _) =>
+        {
+            var v = UpdateService.CurrentSnapshot.Latest?.Version;
+            if (!string.IsNullOrEmpty(v)) UpdateService.DismissVersion(v);
         };
 
-        var cardStack = new StackPanel { Spacing = 16 };
-        card.Child = cardStack;
-        container.Children.Add(card);
+        updateSection.Children.Add(MakeToggleRow(
+            "启动时后台自动检查更新",
+            "每 12 小时静默检查一次不卡启动；检测到爆米花客户端升级或补丁异常时会立即检查。",
+            cfg.AutoCheckUpdates,
+            secondaryBrush,
+            v => { cfg.AutoCheckUpdates = v; cfg.Save(); }));
 
-        // === 1. Cache directory picker ===
+        var mirrorRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var mirrorBox = new TextBox
+        {
+            PlaceholderText = "可选：GitHub 下载镜像前缀（如 https://gh-proxy.com/，留空直连）",
+            Text = cfg.UpdateMirrorPrefix,
+            Width = 380
+        };
+        var mirrorSaveBtn = new Button { Content = "保存镜像" };
+        mirrorSaveBtn.Click += (_, _) =>
+        {
+            cfg.UpdateMirrorPrefix = mirrorBox.Text?.Trim() ?? string.Empty;
+            cfg.Save();
+            mirrorBox.Text = cfg.UpdateMirrorPrefix;
+            mirrorSaveBtn.Content = string.IsNullOrEmpty(cfg.UpdateMirrorPrefix) ? "已恢复直连" : "已保存";
+        };
+        mirrorRow.Children.Add(mirrorBox);
+        mirrorRow.Children.Add(mirrorSaveBtn);
+        updateSection.Children.Add(mirrorRow);
+
+        body.Children.Add(updateSection);
+        body.Children.Add(MakeDivider(dividerBrush));
+
+        // ============================================================
+        // 2. Official Shortcut Takeover (Scheme A)
+        // ============================================================
+        var shortcutRow = new Grid { ColumnSpacing = 12 };
+        shortcutRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        shortcutRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var shortcutLeft = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
+        shortcutLeft.Children.Add(new TextBlock
+        {
+            Text = "官方快捷方式无感启动（桌面 / 开始菜单 / 任务栏）",
+            FontSize = 14,
+            FontWeight = FontWeights.Medium
+        });
+        var shortcutDesc = new TextBlock
+        {
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap
+        };
+        if (secondaryBrush != null) shortcutDesc.Foreground = secondaryBrush;
+        else shortcutDesc.Opacity = 0.72;
+        shortcutLeft.Children.Add(shortcutDesc);
+        Grid.SetColumn(shortcutLeft, 0);
+        shortcutRow.Children.Add(shortcutLeft);
+
+        var shortcutBtnPanel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        var btnShortcutInstall = new Button { Content = "接管官方快捷方式" };
+        var btnShortcutUninstall = new Button { Content = "恢复原版" };
+        shortcutBtnPanel.Children.Add(btnShortcutInstall);
+        shortcutBtnPanel.Children.Add(btnShortcutUninstall);
+        Grid.SetColumn(shortcutBtnPanel, 1);
+        shortcutRow.Children.Add(shortcutBtnPanel);
+
+        void RefreshShortcutStatus()
+        {
+            var (installed, count, summary) = ReadShortcutBackupStatus();
+            if (installed)
+            {
+                shortcutDesc.Text = $"已接管 {count} 个官方快捷方式（{summary}）。直接点原版爆米花图标即可自动加载插件，零修改安装目录。";
+                btnShortcutInstall.Content = "重新扫描接管";
+                btnShortcutUninstall.Visibility = Visibility.Visible;
+            }
+            else
+            {
+                shortcutDesc.Text = "接管后可直接点击桌面/开始菜单/任务栏原有的「网易爆米花」图标自动带插件启动（保留原图标，随时一键还原）。";
+                btnShortcutInstall.Content = "一键接管官方图标";
+                btnShortcutUninstall.Visibility = Visibility.Collapsed;
+            }
+        }
+        RefreshShortcutStatus();
+
+        async Task RunShortcutManagerAsync(string mode)
+        {
+            string scriptPath = Path.Combine(ModConfig.ModRootDir, "ShortcutManager.ps1");
+            if (!File.Exists(scriptPath))
+            {
+                await UpdateUiHelper.ShowSimpleDialogAsync(page.XamlRoot, "缺少脚本", "未找到 ShortcutManager.ps1，请确认插件目录完整。");
+                return;
+            }
+
+            btnShortcutInstall.IsEnabled = false;
+            btnShortcutUninstall.IsEnabled = false;
+            try
+            {
+                string exePath = Environment.ProcessPath ?? string.Empty;
+                var result = await Task.Run(() => RunPowerShellSilent(scriptPath, $"-Mode {mode} -Quiet -ExePath \"{exePath}\""));
+                RefreshShortcutStatus();
+                if (!result.Ok)
+                {
+                    await UpdateUiHelper.ShowSimpleDialogAsync(page.XamlRoot, "快捷方式操作提示",
+                        string.IsNullOrWhiteSpace(result.Output) ? "操作未完全成功，请查看插件目录或手动运行 Install.cmd。" : result.Output);
+                }
+                else if (!string.IsNullOrWhiteSpace(result.Output))
+                {
+                    shortcutDesc.Text = result.Output.Trim();
+                }
+            }
+            finally
+            {
+                btnShortcutInstall.IsEnabled = true;
+                btnShortcutUninstall.IsEnabled = true;
+            }
+        }
+
+        btnShortcutInstall.Click += async (_, _) => await RunShortcutManagerAsync("Install");
+        btnShortcutUninstall.Click += async (_, _) => await RunShortcutManagerAsync("Uninstall");
+
+        body.Children.Add(shortcutRow);
+        body.Children.Add(MakeDivider(dividerBrush));
+
+        // ============================================================
+        // 3. Cache directory picker
+        // ============================================================
         var dirSection = new StackPanel { Spacing = 8 };
         dirSection.Children.Add(new TextBlock
         {
             Text = "缓存存储目录（播放临时缓存 + 海报图片缓存）",
             FontSize = 14,
-            FontWeight = FontWeights.SemiBold
+            FontWeight = FontWeights.Medium
         });
 
-        var dirInfoText = new TextBlock
+        var dirInfoText = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap };
+        var diskUsageText = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap };
+        if (secondaryBrush != null)
         {
-            FontSize = 12,
-            Opacity = 0.8,
-            TextWrapping = TextWrapping.Wrap
-        };
-        var diskUsageText = new TextBlock
+            dirInfoText.Foreground = secondaryBrush;
+            diskUsageText.Foreground = tertiaryBrush ?? secondaryBrush;
+        }
+        else
         {
-            FontSize = 12,
-            Opacity = 0.72,
-            TextWrapping = TextWrapping.Wrap
-        };
+            dirInfoText.Opacity = 0.8;
+            diskUsageText.Opacity = 0.72;
+        }
 
         void RefreshDirLabels()
         {
@@ -185,6 +757,7 @@ public static class SettingsUiPatches
                 : $"当前目录：{cfg.CacheDirectory}";
             diskUsageText.Text = $"目标磁盘可用空间：{CachePathPatches.FormatBytes(freeBytes)}  |  播放缓存：{CachePathPatches.FormatBytes(ffBytes)}  |  海报缓存：{CachePathPatches.FormatBytes(imgBytes)}"
                                + (freeBytes >= 0 && freeBytes < 500L * 1024 * 1024 ? "  ⚠ 空间偏紧，建议改到其他磁盘" : "");
+            RefreshHeaderSummary();
         }
         RefreshDirLabels();
 
@@ -251,16 +824,17 @@ public static class SettingsUiPatches
         dirSection.Children.Add(dirInfoText);
         dirSection.Children.Add(diskUsageText);
         dirSection.Children.Add(dirButtons);
-        cardStack.Children.Add(dirSection);
+        body.Children.Add(dirSection);
+        body.Children.Add(MakeDivider(dividerBrush));
 
-        cardStack.Children.Add(MakeDivider());
-
-        // === 2. Max pre-buffer duration slider ===
-        var bufSection = new StackPanel { Spacing = 6 };
+        // ============================================================
+        // 4. Playback Pre-Buffer Policy
+        // ============================================================
+        var bufSection = new StackPanel { Spacing = 8 };
         var maxBufLabel = new TextBlock
         {
             FontSize = 14,
-            FontWeight = FontWeights.SemiBold,
+            FontWeight = FontWeights.Medium,
             Text = FormatMaxBufLabel(cfg.MaxBufferSeconds)
         };
         var maxBufSlider = new Slider
@@ -278,9 +852,9 @@ public static class SettingsUiPatches
             cfg.MaxBufferSeconds = val;
             cfg.Save();
             maxBufLabel.Text = FormatMaxBufLabel(val);
+            RefreshHeaderSummary();
         };
 
-        // Min & Resume thresholds
         var threshRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16 };
         var minBox = new NumberBox
         {
@@ -320,62 +894,77 @@ public static class SettingsUiPatches
         threshRow.Children.Add(minBox);
         threshRow.Children.Add(resumeBox);
 
+        var bufHint = new TextBlock
+        {
+            Text = "官方默认最多提前缓存 120 秒，修改后对下次打开的视频生效（原盘建议设 300~600 秒，并选空间充足的磁盘）。",
+            FontSize = 12,
+            TextWrapping = TextWrapping.Wrap
+        };
+        if (secondaryBrush != null) bufHint.Foreground = secondaryBrush;
+        else bufHint.Opacity = 0.72;
+
         bufSection.Children.Add(maxBufLabel);
         bufSection.Children.Add(maxBufSlider);
         bufSection.Children.Add(threshRow);
-        bufSection.Children.Add(new TextBlock
-        {
-            Text = "说明：官方默认最多提前缓存 120 秒。修改后对下次打开的视频生效（原盘建议设 300~600 秒，并选空间充足的磁盘）。",
-            FontSize = 12,
-            Opacity = 0.72,
-            TextWrapping = TextWrapping.Wrap
-        });
-        cardStack.Children.Add(bufSection);
+        bufSection.Children.Add(bufHint);
+        body.Children.Add(bufSection);
+        body.Children.Add(MakeDivider(dividerBrush));
 
-        cardStack.Children.Add(MakeDivider());
-
-        // === 3. Feature toggles ===
-        cardStack.Children.Add(MakeToggleRow(
+        // ============================================================
+        // 5. Feature Toggles
+        // ============================================================
+        body.Children.Add(MakeToggleRow(
             "百度网盘多线程流池加速（stream_pool）",
-            "为百度网盘原画直链开启播放内核的多连接流池（官方仅对 115 网盘开启）。若遇限流断流可随时关闭。",
+            "默认关闭。开启后为百度网盘直链启用内核多连接流池，部分账号/时段可能触发百度限流或断流，按需开启。",
             cfg.EnableBaiduStreamPool,
-            v => { cfg.EnableBaiduStreamPool = v; cfg.Save(); }));
+            secondaryBrush,
+            v => { cfg.EnableBaiduStreamPool = v; cfg.Save(); RefreshHeaderSummary(); }));
 
-        cardStack.Children.Add(MakeToggleRow(
+        body.Children.Add(MakeToggleRow(
             "进度条显示已缓冲进度",
             "在播放器进度条轨道上叠加浅蓝色预缓冲条，直观查看当前已提前缓存到哪一秒。",
             cfg.ShowBufferBarOnSeekBar,
+            secondaryBrush,
             v => { cfg.ShowBufferBarOnSeekBar = v; cfg.Save(); }));
 
-        cardStack.Children.Add(MakeToggleRow(
+        body.Children.Add(MakeToggleRow(
             "播放时默认展开内置状态监控浮层",
-            "显示网速、缓冲秒数、内核磁盘缓存命中与码率。无论开关与否，播放时随时可按 F9 或 Ctrl+Shift+D 切换显示。",
+            "显示网速、缓冲秒数、内核磁盘缓存命中与码率。无论开关与否，播放时随时可按 F9 或 Ctrl+Shift+D 切换。",
             cfg.AutoShowStatsHud,
+            secondaryBrush,
             v => { cfg.AutoShowStatsHud = v; cfg.Save(); }));
 
         var (pHits, pDl, pFail, pDel) = PosterWallPatches.GetStats();
-        cardStack.Children.Add(MakeToggleRow(
-            "海报墙修复（豆瓣全域名 Referer + 防丢队 + 损坏校验）",
-            $"修复豆瓣 img1/2/3/9 缺 Referer、并发队满丢图、字典竞态与 HTML 错写缓存。本次会话：命中 {pHits} / 下载 {pDl} / 失败 {pFail} / 清理损坏 {pDel}。",
+        body.Children.Add(MakeToggleRow(
+            "海报墙空白修复（豆瓣全域名 Referer + 防丢队 + 损坏校验）",
+            $"本次会话统计：命中 {pHits} / 下载 {pDl} / 失败 {pFail} / 清理损坏 {pDel}。",
             cfg.FixPosterWall,
+            secondaryBrush,
             v => { cfg.FixPosterWall = v; cfg.Save(); }));
 
-        cardStack.Children.Add(MakeToggleRow(
+        body.Children.Add(MakeToggleRow(
             "详情页演员点击查看关联作品",
-            "点击电影/剧集详情页中的演员或导演头像，弹出其库中关联作品与 TMDB 完整作品列表。",
+            "点击电影/剧集详情页中的演员或导演头像，弹出库内关联作品与可选 TMDB 完整作品列表。",
             cfg.EnableActorFilmography,
+            secondaryBrush,
             v => { cfg.EnableActorFilmography = v; cfg.Save(); }));
 
-        // Actor index & optional TMDB API Key
+        body.Children.Add(MakeDivider(dividerBrush));
+
+        // ============================================================
+        // 6. Actor index & optional TMDB API Key
+        // ============================================================
         var actorSection = new StackPanel { Spacing = 8 };
         var (idxTotal, idxCrew) = ActorIndexService.GetIndexStats();
         var idxStatus = new TextBlock
         {
             Text = $"本地演员索引：已收录 {idxCrew} / {idxTotal} 部库中影片（不填 TMDB Key 也能查库内作品）",
             FontSize = 12,
-            Opacity = 0.78,
             TextWrapping = TextWrapping.Wrap
         };
+        if (secondaryBrush != null) idxStatus.Foreground = secondaryBrush;
+        else idxStatus.Opacity = 0.78;
+
         var idxScanBtn = new Button { Content = "扫描媒体库建立演员索引" };
         idxScanBtn.Click += async (_, _) =>
         {
@@ -407,30 +996,143 @@ public static class SettingsUiPatches
         actorSection.Children.Add(idxStatus);
         actorSection.Children.Add(idxScanBtn);
         actorSection.Children.Add(tmdbRow);
-        cardStack.Children.Add(actorSection);
+        body.Children.Add(actorSection);
 
-        // Footer
-        cardStack.Children.Add(new TextBlock
+        body.Children.Add(MakeDivider(dividerBrush));
+
+        // ============================================================
+        // 7. Footer (paths & open mod dir)
+        // ============================================================
+        var footerRow = new Grid { ColumnSpacing = 12 };
+        footerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        footerRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+        var footerText = new TextBlock
         {
-            Text = $"配置文件：{ModConfig.ConfigPath}  |  日志：{ModLog.LogPath}",
+            Text = $"配置：{ModConfig.ConfigPath}  |  日志：{ModLog.LogPath}",
             FontSize = 11,
-            Opacity = 0.55,
-            TextWrapping = TextWrapping.Wrap
-        });
+            TextWrapping = TextWrapping.Wrap,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        if (tertiaryBrush != null) footerText.Foreground = tertiaryBrush;
+        else footerText.Opacity = 0.55;
+        Grid.SetColumn(footerText, 0);
+        footerRow.Children.Add(footerText);
 
+        var openModDirBtn = new HyperlinkButton
+        {
+            Content = "打开插件目录",
+            FontSize = 12,
+            Padding = new Thickness(6, 2, 6, 2),
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        openModDirBtn.Click += (_, _) =>
+        {
+            try { Process.Start(new ProcessStartInfo("explorer.exe", ModConfig.ModRootDir) { UseShellExecute = true }); }
+            catch { }
+        };
+        Grid.SetColumn(openModDirBtn, 1);
+        footerRow.Children.Add(openModDirBtn);
+        body.Children.Add(footerRow);
+
+        expander.Content = body;
+        container.Children.Add(expander);
+
+        // Live sync with UpdateService events
+        var weakPage = new WeakReference<SettingsPage>(page);
+        void OnUpdateStateChanged(UpdateCheckSnapshot snap)
+        {
+            if (!weakPage.TryGetTarget(out var target))
+            {
+                UpdateService.StateChanged -= OnUpdateStateChanged;
+                return;
+            }
+            target.DispatcherQueue?.TryEnqueue(() =>
+            {
+                try { RefreshUpdateUi(snap); } catch { }
+            });
+        }
+        UpdateService.StateChanged += OnUpdateStateChanged;
+        page.Unloaded += (_, _) => UpdateService.StateChanged -= OnUpdateStateChanged;
+
+        RefreshUpdateUi(UpdateService.CurrentSnapshot);
         return container;
+    }
+
+    private static (bool Installed, int Count, string Summary) ReadShortcutBackupStatus()
+    {
+        try
+        {
+            string path = Path.Combine(ModConfig.ModRootDir, "shortcut_backup.json");
+            if (!File.Exists(path)) return (false, 0, string.Empty);
+
+            using var doc = JsonDocument.Parse(File.ReadAllText(path, Encoding.UTF8));
+            if (doc.RootElement.TryGetProperty("items", out var items) && items.ValueKind == JsonValueKind.Array)
+            {
+                var locs = new List<string>();
+                int count = 0;
+                foreach (var it in items.EnumerateArray())
+                {
+                    string lnkPath = it.TryGetProperty("path", out var p) ? (p.GetString() ?? string.Empty) : string.Empty;
+                    if (!string.IsNullOrEmpty(lnkPath) && File.Exists(lnkPath))
+                    {
+                        count++;
+                        string tag = it.TryGetProperty("location", out var l) ? (l.GetString() ?? string.Empty) : string.Empty;
+                        if (!string.IsNullOrEmpty(tag) && !locs.Contains(tag)) locs.Add(tag);
+                    }
+                }
+                if (count > 0) return (true, count, locs.Count > 0 ? string.Join(" / ", locs) : "官方入口");
+            }
+        }
+        catch { }
+        return (false, 0, string.Empty);
+    }
+
+    private static (bool Ok, string Output) RunPowerShellSilent(string scriptPath, string args)
+    {
+        try
+        {
+            string psExe = Path.Combine(
+                Environment.GetFolderPath(Environment.SpecialFolder.System),
+                "WindowsPowerShell", "v1.0", "powershell.exe");
+            if (!File.Exists(psExe)) psExe = "powershell.exe";
+
+            var psi = new ProcessStartInfo
+            {
+                FileName = psExe,
+                Arguments = $"-NoProfile -ExecutionPolicy Bypass -File \"{scriptPath}\" {args}",
+                WorkingDirectory = ModConfig.ModRootDir,
+                UseShellExecute = false,
+                CreateNoWindow = true,
+                RedirectStandardOutput = true,
+                RedirectStandardError = true,
+                StandardOutputEncoding = Encoding.UTF8,
+                StandardErrorEncoding = Encoding.UTF8
+            };
+            using var proc = Process.Start(psi);
+            if (proc == null) return (false, "无法启动 PowerShell。");
+            string stdout = proc.StandardOutput.ReadToEnd();
+            string stderr = proc.StandardError.ReadToEnd();
+            proc.WaitForExit(20000);
+            string merged = string.IsNullOrWhiteSpace(stdout) ? stderr : stdout;
+            return (proc.ExitCode == 0, merged.Trim());
+        }
+        catch (Exception ex)
+        {
+            return (false, ex.Message);
+        }
     }
 
     private static string FormatMaxBufLabel(int sec)
         => $"最大提前缓冲时长：{sec} 秒（{sec / 60.0:F1} 分钟）";
 
-    private static Border MakeDivider() => new()
+    private static Border MakeDivider(Brush brush) => new()
     {
         Height = 1,
-        Background = new SolidColorBrush(Color.FromArgb(30, 128, 128, 128))
+        Background = brush
     };
 
-    private static Grid MakeToggleRow(string title, string desc, bool initial, Action<bool> onChanged)
+    private static Grid MakeToggleRow(string title, string desc, bool initial, Brush? secondaryBrush, Action<bool> onChanged)
     {
         var grid = new Grid { ColumnSpacing = 16 };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -438,7 +1140,10 @@ public static class SettingsUiPatches
 
         var left = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
         left.Children.Add(new TextBlock { Text = title, FontSize = 14, FontWeight = FontWeights.Medium });
-        left.Children.Add(new TextBlock { Text = desc, FontSize = 12, Opacity = 0.72, TextWrapping = TextWrapping.Wrap });
+        var descTb = new TextBlock { Text = desc, FontSize = 12, TextWrapping = TextWrapping.Wrap };
+        if (secondaryBrush != null) descTb.Foreground = secondaryBrush;
+        else descTb.Opacity = 0.72;
+        left.Children.Add(descTb);
         Grid.SetColumn(left, 0);
 
         var toggle = new ToggleSwitch

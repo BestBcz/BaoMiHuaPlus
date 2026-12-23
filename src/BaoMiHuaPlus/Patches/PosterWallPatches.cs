@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Security.Cryptography;
 using System.Text;
 using System.Text.RegularExpressions;
+using BaoMiHuaPlus.Services;
 using Filmly.Helpers;
 using Filmly.Services;
 using HarmonyLib;
@@ -49,12 +50,12 @@ public static class PosterWallPatches
         var getImageFile = AccessTools.Method(typeof(ImageCacheService), nameof(ImageCacheService.GetImageFileAsync));
         if (getImageFile == null)
         {
-            ModLog.Warn("PosterWallPatches: ImageCacheService.GetImageFileAsync not found");
+            PatchHealthTracker.Record("poster_wall", "海报墙修复", false, "GetImageFileAsync not found");
             return;
         }
 
         harmony.Patch(getImageFile, prefix: new HarmonyMethod(typeof(PosterWallPatches), nameof(PrefixGetImageFileAsync)));
-        ModLog.Info("PosterWallPatches: hooked ImageCacheService.GetImageFileAsync");
+        PatchHealthTracker.Record("poster_wall", "海报墙修复", true);
 
         // Scrub any pre-existing 0-byte or HTML-corrupted cache files in background
         if (ModConfig.Current.FixPosterWall)

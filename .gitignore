@@ -4,12 +4,19 @@ obj/
 dist/
 nuget/
 *.zip
+*.sha256
 *.nupkg
+update-manifest.json
+release_stage_tmp_*/
 
 # User runtime state & private data
 config.json
 actor_index.json
 baomihua_path.txt
+update_state.json
+shortcut_backup.json
+update_staging/
+update_backup/
 *.log
 .bmh_write_test_*
 

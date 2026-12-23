@@ -1,4 +1,5 @@
 using System.Reflection;
+using BaoMiHuaPlus.Services;
 using Filmly.Services;
 using HarmonyLib;
 
@@ -26,13 +27,14 @@ public static class CachePathPatches
     public static void Install(Harmony harmony)
     {
         var ctor = AccessTools.Constructor(typeof(ImageCacheService), Type.EmptyTypes);
-        if (ctor == null)
+        bool fieldsOk = F_Root != null && F_DirMap != null;
+        if (ctor == null || !fieldsOk)
         {
-            ModLog.Warn("CachePathPatches: ImageCacheService..ctor not found");
+            PatchHealthTracker.Record("cache_path", "缓存目录重定向", false, $"ctor={ctor != null}, fields={fieldsOk}");
             return;
         }
         harmony.Patch(ctor, postfix: new HarmonyMethod(typeof(CachePathPatches), nameof(OnImageCacheServiceCtor)));
-        ModLog.Info("CachePathPatches: hooked ImageCacheService..ctor");
+        PatchHealthTracker.Record("cache_path", "缓存目录重定向", true);
     }
 
     private static void OnImageCacheServiceCtor(ImageCacheService __instance)

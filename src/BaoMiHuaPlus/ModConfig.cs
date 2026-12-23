@@ -46,12 +46,14 @@ public sealed class ModConfig
     public int MinBufferSeconds { get; set; } = 2;
     public int ResumeBufferSeconds { get; set; } = 8;
     public int MaxBufferSeconds { get; set; } = 300;
-    public bool EnableBaiduStreamPool { get; set; } = true;
+    public bool EnableBaiduStreamPool { get; set; } = false;
     public bool ShowBufferBarOnSeekBar { get; set; } = true;
     public bool AutoShowStatsHud { get; set; } = false;
     public bool FixPosterWall { get; set; } = true;
     public bool EnableActorFilmography { get; set; } = true;
     public string TmdbApiKey { get; set; } = string.Empty;
+    public bool AutoCheckUpdates { get; set; } = true;
+    public string UpdateMirrorPrefix { get; set; } = string.Empty;
 
     private static ModConfig? _current;
     private static readonly object _lock = new();
@@ -118,6 +120,11 @@ public sealed class ModConfig
         MaxBufferSeconds = Math.Clamp(MaxBufferSeconds, Math.Max(30, ResumeBufferSeconds), 1800);
         CacheDirectory ??= string.Empty;
         TmdbApiKey ??= string.Empty;
+        UpdateMirrorPrefix = (UpdateMirrorPrefix ?? string.Empty).Trim();
+        if (!string.IsNullOrEmpty(UpdateMirrorPrefix) && !UpdateMirrorPrefix.EndsWith('/'))
+        {
+            UpdateMirrorPrefix += "/";
+        }
     }
 
     public void Save()

@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Text.RegularExpressions;
+using BaoMiHuaPlus.Services;
 using Filmly.Controls;
 using Filmly.Playback;
 using HarmonyLib;
@@ -47,6 +48,12 @@ public static class PlaybackCachePatches
 
     public static void Install(Harmony harmony, Assembly baoMiHuaAsm)
     {
+        bool bufferPolicyOk = false;
+        bool streamPoolOk = false;
+        bool statsHudOk = false;
+        bool hotkeysOk = false;
+        bool seekBarOk = false;
+
         try
         {
             var typeAI = baoMiHuaAsm.GetType("a.aI", throwOnError: false);
@@ -60,14 +67,10 @@ public static class PlaybackCachePatches
 
                 // 1. Patch a.ai.A(a.aI options) -> adjust min / resume / max buffer seconds
                 var createMethod = AccessTools.Method(typeAi, "A", new[] { typeAI });
-                if (createMethod != null)
+                if (createMethod != null && _optMinBuf != null && _optResumeBuf != null && _optMaxBuf != null)
                 {
                     harmony.Patch(createMethod, prefix: new HarmonyMethod(typeof(PlaybackCachePatches), nameof(PrefixCreateNativePlayer)));
-                    ModLog.Info("PlaybackCachePatches: hooked a.ai.A(aI) [buffer policy]");
-                }
-                else
-                {
-                    ModLog.Warn("PlaybackCachePatches: a.ai.A(aI) not found");
+                    bufferPolicyOk = true;
                 }
 
                 // 2. Patch a.ai.A(string url, string ua, string headers, bool useStreamPool) -> Baidu stream_pool & TEMP refresh
@@ -75,16 +78,8 @@ public static class PlaybackCachePatches
                 if (loadExMethod != null)
                 {
                     harmony.Patch(loadExMethod, prefix: new HarmonyMethod(typeof(PlaybackCachePatches), nameof(PrefixLoadMediaEx)));
-                    ModLog.Info("PlaybackCachePatches: hooked a.ai.A(url, ua, headers, streamPool)");
+                    streamPoolOk = true;
                 }
-                else
-                {
-                    ModLog.Warn("PlaybackCachePatches: a.ai.A(url, ua, headers, bool) not found");
-                }
-            }
-            else
-            {
-                ModLog.Warn($"PlaybackCachePatches: native wrapper types missing (a.aI={typeAI != null}, a.ai={typeAi != null})");
             }
 
             // 3. Patch MediaPlayerKitPlayer ctor, Play(), and c() (HUD stats text)
@@ -104,29 +99,34 @@ public static class PlaybackCachePatches
             if (statsMethod != null)
             {
                 harmony.Patch(statsMethod, postfix: new HarmonyMethod(typeof(PlaybackCachePatches), nameof(PostfixPlayerStatsText)));
-                ModLog.Info("PlaybackCachePatches: hooked MediaPlayerKitPlayer.c() [stats HUD]");
+                statsHudOk = true;
             }
 
             // 4. Patch PlayerElement ctor -> add F9 & Ctrl+Shift+D HUD hotkeys + optional auto-show
             var peCtor = AccessTools.Constructor(typeof(PlayerElement), Type.EmptyTypes);
-            if (peCtor != null)
+            if (peCtor != null && F_HudBorder != null)
             {
                 harmony.Patch(peCtor, postfix: new HarmonyMethod(typeof(PlaybackCachePatches), nameof(PostfixPlayerElementCtor)));
-                ModLog.Info("PlaybackCachePatches: hooked PlayerElement..ctor [HUD hotkeys]");
+                hotkeysOk = true;
             }
 
             // 5. Patch SeekBar ctor -> overlay real-time buffered progress bar
             var sbCtor = AccessTools.Constructor(typeof(SeekBar), Type.EmptyTypes);
-            if (sbCtor != null)
+            if (sbCtor != null && F_SeekSlider != null)
             {
                 harmony.Patch(sbCtor, postfix: new HarmonyMethod(typeof(PlaybackCachePatches), nameof(PostfixSeekBarCtor)));
-                ModLog.Info("PlaybackCachePatches: hooked SeekBar..ctor [buffer bar]");
+                seekBarOk = true;
             }
         }
         catch (Exception ex)
         {
             ModLog.Error("PlaybackCachePatches.Install failed", ex);
         }
+
+        PatchHealthTracker.Record("playback_buffer", "播放预缓冲策略", bufferPolicyOk);
+        PatchHealthTracker.Record("baidu_streampool", "网盘流池开关", streamPoolOk);
+        PatchHealthTracker.Record("stats_hud", "监控浮层与快捷键", statsHudOk && hotkeysOk);
+        PatchHealthTracker.Record("seekbar_buffer", "进度条预缓冲条", seekBarOk);
     }
 
     private static void PrefixCreateNativePlayer(object? __0)

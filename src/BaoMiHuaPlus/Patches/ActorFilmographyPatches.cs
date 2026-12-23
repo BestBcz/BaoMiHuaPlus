@@ -35,37 +35,41 @@ public static class ActorFilmographyPatches
         {
             // 1. Auto-index movie & TV details whenever loaded
             var mMovie = AccessTools.Method(typeof(NtHelper), nameof(NtHelper.Query_MoviesDetails));
+            bool movieApiOk = mMovie != null;
             if (mMovie != null)
             {
                 harmony.Patch(mMovie, postfix: new HarmonyMethod(typeof(ActorFilmographyPatches), nameof(PostfixQueryMoviesDetails)));
-                ModLog.Info("ActorFilmographyPatches: hooked NtHelper.Query_MoviesDetails");
             }
 
             var mTv = AccessTools.Method(typeof(NtHelper), nameof(NtHelper.Query_TVSeriesDetails));
+            bool tvApiOk = mTv != null;
             if (mTv != null)
             {
                 harmony.Patch(mTv, postfix: new HarmonyMethod(typeof(ActorFilmographyPatches), nameof(PostfixQueryTVSeriesDetails)));
-                ModLog.Info("ActorFilmographyPatches: hooked NtHelper.Query_TVSeriesDetails");
             }
 
             // 2. Hook FilmVideoDetailPage..ctor -> make actor ListBox clickable
             var filmCtor = AccessTools.Constructor(typeof(FilmVideoDetailPage), Type.EmptyTypes);
+            bool filmUiOk = filmCtor != null && F_FilmActorListBox != null && F_FilmDetailData != null;
             if (filmCtor != null)
             {
                 harmony.Patch(filmCtor, postfix: new HarmonyMethod(typeof(ActorFilmographyPatches), nameof(PostfixFilmDetailCtor)));
-                ModLog.Info("ActorFilmographyPatches: hooked FilmVideoDetailPage..ctor");
             }
 
             // 3. Hook TVSeriesVideoDetailPage..ctor -> make actor ListBox clickable
             var tvCtor = AccessTools.Constructor(typeof(TVSeriesVideoDetailPage), Type.EmptyTypes);
+            bool tvUiOk = tvCtor != null && F_TvActorListBox != null && F_TvDetailData != null;
             if (tvCtor != null)
             {
                 harmony.Patch(tvCtor, postfix: new HarmonyMethod(typeof(ActorFilmographyPatches), nameof(PostfixTvDetailCtor)));
-                ModLog.Info("ActorFilmographyPatches: hooked TVSeriesVideoDetailPage..ctor");
             }
+
+            PatchHealthTracker.Record("actor_index", "媒体库演员索引", movieApiOk && tvApiOk);
+            PatchHealthTracker.Record("actor_ui", "详情页演员点击", filmUiOk && tvUiOk);
         }
         catch (Exception ex)
         {
+            PatchHealthTracker.Record("actor_ui", "详情页演员关联", false, ex.Message);
             ModLog.Error("ActorFilmographyPatches.Install failed", ex);
         }
     }
