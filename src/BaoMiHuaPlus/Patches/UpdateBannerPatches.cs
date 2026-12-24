@@ -5,6 +5,8 @@ using Filmly.Views;
 using HarmonyLib;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Input;
+using Windows.System;
 
 namespace BaoMiHuaPlus.Patches;
 
@@ -48,7 +50,8 @@ public static class UpdateBannerPatches
                 }
 
                 MountBanner(__instance, hostGrid);
-                ModLog.Info($"UpdateBannerPatches: mounted top update InfoBar into ShellPage ({hostGrid.GetType().Name})");
+                MountPosterRetryBanner(__instance, hostGrid);
+                ModLog.Info($"UpdateBannerPatches: mounted top update & poster-retry InfoBars into ShellPage ({hostGrid.GetType().Name})");
                 UpdateService.ScheduleStartupCheck(delayMs: 3500);
             }
             catch (Exception ex)
@@ -371,5 +374,187 @@ public static class UpdateBannerPatches
 
         // Render initial state if already available
         ApplySnapshot(UpdateService.CurrentSnapshot);
+    }
+
+    private static void MountPosterRetryBanner(ShellPage page, Grid hostGrid)
+    {
+        if (hostGrid.Children.OfType<FrameworkElement>().Any(e => e.Name == "BaoMiHuaPlusPosterRetryHost"))
+            return;
+
+        bool posterDismissed = false;
+        bool retrying = false;
+        int lastObservedFailed = 0;
+
+        var infoBar = new InfoBar
+        {
+            Name = "BaoMiHuaPlusPosterRetryInfoBar",
+            IsOpen = false,
+            IsClosable = true,
+            Severity = InfoBarSeverity.Informational,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            MaxWidth = 540
+        };
+
+        var retryBtn = new Button { Content = "重试失败海报" };
+        var accentStyle = UpdateUiHelper.TryGetThemeStyle("AccentButtonStyle");
+        if (accentStyle != null) retryBtn.Style = accentStyle;
+        infoBar.ActionButton = retryBtn;
+
+        var overlay = new Border
+        {
+            Name = "BaoMiHuaPlusPosterRetryHost",
+            VerticalAlignment = VerticalAlignment.Bottom,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Margin = new Thickness(0, 0, 24, 20),
+            Visibility = Visibility.Collapsed,
+            Child = infoBar
+        };
+        Canvas.SetZIndex(overlay, 940);
+        if (hostGrid.RowDefinitions.Count > 0) Grid.SetRow(overlay, hostGrid.RowDefinitions.Count - 1);
+        if (hostGrid.ColumnDefinitions.Count > 0) Grid.SetColumn(overlay, hostGrid.ColumnDefinitions.Count - 1);
+        hostGrid.Children.Add(overlay);
+
+        async Task RunRetryAsync(bool triggeredManually)
+        {
+            if (retrying) return;
+            int count = PosterWallPatches.PendingFailedCount;
+            if (count == 0)
+            {
+                if (triggeredManually)
+                {
+                    infoBar.Severity = InfoBarSeverity.Success;
+                    infoBar.Title = "海报墙状态正常";
+                    infoBar.Message = "当前没有下载失败的海报需要重试。";
+                    retryBtn.Visibility = Visibility.Collapsed;
+                    overlay.Visibility = Visibility.Visible;
+                    infoBar.IsOpen = true;
+                    await Task.Delay(2600);
+                    if (!retrying)
+                    {
+                        infoBar.IsOpen = false;
+                        overlay.Visibility = Visibility.Collapsed;
+                    }
+                }
+                return;
+            }
+
+            retrying = true;
+            posterDismissed = false;
+            retryBtn.IsEnabled = false;
+            retryBtn.Visibility = Visibility.Visible;
+            retryBtn.Content = "重试中...";
+            infoBar.Severity = InfoBarSeverity.Informational;
+            infoBar.Title = $"正在重试 {count} 张失败海报...";
+            infoBar.Message = "成功后将原地刷新空白海报，无需重启。";
+            overlay.Visibility = Visibility.Visible;
+            infoBar.IsOpen = true;
+
+            var (total, succeeded, remaining) = await PosterWallPatches.RetryAllFailedAsync((done, tot, ok) =>
+            {
+                page.DispatcherQueue?.TryEnqueue(() =>
+                {
+                    infoBar.Title = $"正在重试失败海报 ({done}/{tot})";
+                    infoBar.Message = $"已恢复 {ok} 张，成功后会自动刷新显示...";
+                });
+            });
+
+            retrying = false;
+            retryBtn.IsEnabled = true;
+
+            if (remaining == 0)
+            {
+                infoBar.Severity = InfoBarSeverity.Success;
+                infoBar.Title = $"全部 {succeeded} 张海报已恢复显示";
+                infoBar.Message = "海报已写入本地缓存并原地刷新。";
+                retryBtn.Visibility = Visibility.Collapsed;
+                await Task.Delay(3200);
+                if (!retrying && PosterWallPatches.PendingFailedCount == 0)
+                {
+                    infoBar.IsOpen = false;
+                    overlay.Visibility = Visibility.Collapsed;
+                }
+            }
+            else
+            {
+                string detail = PosterWallPatches.GetFailureBreakdownText();
+                infoBar.Severity = InfoBarSeverity.Warning;
+                infoBar.Title = $"已恢复 {succeeded}/{total} 张，仍有 {remaining} 张失败";
+                infoBar.Message = string.IsNullOrEmpty(detail)
+                    ? "可稍后再次点击重试或按 Ctrl+Shift+R。"
+                    : $"主要原因：{detail}（可点击重试或按 Ctrl+Shift+R）";
+                retryBtn.Content = $"再次重试 ({remaining})";
+                retryBtn.Visibility = Visibility.Visible;
+            }
+        }
+
+        retryBtn.Click += async (_, _) => await RunRetryAsync(triggeredManually: true);
+        infoBar.CloseButtonClick += (_, _) =>
+        {
+            posterDismissed = true;
+            overlay.Visibility = Visibility.Collapsed;
+        };
+
+        // Ctrl+Shift+R hotkey anywhere in ShellPage -> retry all failed posters immediately
+        try
+        {
+            var accel = new KeyboardAccelerator
+            {
+                Key = VirtualKey.R,
+                Modifiers = VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift
+            };
+            accel.Invoked += async (_, args) =>
+            {
+                args.Handled = true;
+                await RunRetryAsync(triggeredManually: true);
+            };
+            page.KeyboardAccelerators.Add(accel);
+        }
+        catch { }
+
+        var weakPage = new WeakReference<ShellPage>(page);
+        void OnPosterStatsChanged()
+        {
+            if (!weakPage.TryGetTarget(out var target))
+            {
+                PosterWallPatches.StatsChanged -= OnPosterStatsChanged;
+                return;
+            }
+            target.DispatcherQueue?.TryEnqueue(() =>
+            {
+                if (retrying) return;
+                int failed = PosterWallPatches.PendingFailedCount;
+                if (failed == 0)
+                {
+                    lastObservedFailed = 0;
+                    if (infoBar.IsOpen && retryBtn.Visibility == Visibility.Visible)
+                    {
+                        infoBar.IsOpen = false;
+                        overlay.Visibility = Visibility.Collapsed;
+                    }
+                    return;
+                }
+
+                // Re-show subtle bottom-right retry toast when failed count grows noticeably (e.g. >= 3)
+                if (posterDismissed && failed <= lastObservedFailed + 4) return;
+                if (failed >= 3)
+                {
+                    posterDismissed = false;
+                    lastObservedFailed = failed;
+                    string detail = PosterWallPatches.GetFailureBreakdownText();
+                    infoBar.Severity = InfoBarSeverity.Warning;
+                    infoBar.Title = $"有 {failed} 张海报加载失败";
+                    infoBar.Message = string.IsNullOrEmpty(detail)
+                        ? "后台将自动温和重试，也可随时点击重试（快捷键 Ctrl+Shift+R）。"
+                        : $"{detail} · 可点击重试（Ctrl+Shift+R）";
+                    retryBtn.Content = $"重试 ({failed})";
+                    retryBtn.Visibility = Visibility.Visible;
+                    overlay.Visibility = Visibility.Visible;
+                    infoBar.IsOpen = true;
+                }
+            });
+        }
+
+        PosterWallPatches.StatsChanged += OnPosterStatsChanged;
+        page.Unloaded += (_, _) => PosterWallPatches.StatsChanged -= OnPosterStatsChanged;
     }
 }

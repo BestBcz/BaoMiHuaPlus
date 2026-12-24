@@ -815,11 +815,14 @@ public static class SettingsUiPatches
             btnScrubPosters.Content = n > 0 ? $"已清理 {n} 张损坏海报" : "海报缓存均正常";
         };
 
+        var btnRetryPosters = new Button { Content = FormatRetryPosterBtn(PosterWallPatches.PendingFailedCount) };
+
         dirButtons.Children.Add(btnChoose);
         dirButtons.Children.Add(btnReset);
         dirButtons.Children.Add(btnOpen);
         dirButtons.Children.Add(btnClean);
         dirButtons.Children.Add(btnScrubPosters);
+        dirButtons.Children.Add(btnRetryPosters);
 
         dirSection.Children.Add(dirInfoText);
         dirSection.Children.Add(diskUsageText);
@@ -896,7 +899,7 @@ public static class SettingsUiPatches
 
         var bufHint = new TextBlock
         {
-            Text = "官方默认最多提前缓存 120 秒，修改后对下次打开的视频生效（原盘建议设 300~600 秒，并选空间充足的磁盘）。",
+            Text = "官方默认最多提前缓存 120 秒、暂停阈值 2 秒。修改后对下次打开的视频生效（原盘建议设 300~600 秒；开启下方极速快进时，Seek 后起播阈值自动压至 1 秒）。",
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap
         };
@@ -914,6 +917,13 @@ public static class SettingsUiPatches
         // 5. Feature Toggles
         // ============================================================
         body.Children.Add(MakeToggleRow(
+            "极速快进响应（免防抖 + 低阈值重播）",
+            "默认开启。单次点击进度条或快捷键跳转时跳过 60ms 防抖，并将 Seek 后内核最小起播阈值压至 1 秒以缩短已缓存片段切帧等待。",
+            cfg.FastSeekMode,
+            secondaryBrush,
+            v => { cfg.FastSeekMode = v; cfg.Save(); }));
+
+        body.Children.Add(MakeToggleRow(
             "百度网盘多线程流池加速（stream_pool）",
             "默认关闭。开启后为百度网盘直链启用内核多连接流池，部分账号/时段可能触发百度限流或断流，按需开启。",
             cfg.EnableBaiduStreamPool,
@@ -922,7 +932,7 @@ public static class SettingsUiPatches
 
         body.Children.Add(MakeToggleRow(
             "进度条显示已缓冲进度",
-            "在播放器进度条轨道上叠加浅蓝色预缓冲条，直观查看当前已提前缓存到哪一秒。",
+            "在播放器底层轨道上叠加柔和浅灰色已缓冲区间（锚定真实时间轴，拖放滑块时不漂移、不虚长）。",
             cfg.ShowBufferBarOnSeekBar,
             secondaryBrush,
             v => { cfg.ShowBufferBarOnSeekBar = v; cfg.Save(); }));
@@ -934,13 +944,66 @@ public static class SettingsUiPatches
             secondaryBrush,
             v => { cfg.AutoShowStatsHud = v; cfg.Save(); }));
 
-        var (pHits, pDl, pFail, pDel) = PosterWallPatches.GetStats();
-        body.Children.Add(MakeToggleRow(
-            "海报墙空白修复（豆瓣全域名 Referer + 防丢队 + 损坏校验）",
-            $"本次会话统计：命中 {pHits} / 下载 {pDl} / 失败 {pFail} / 清理损坏 {pDel}。",
-            cfg.FixPosterWall,
-            secondaryBrush,
-            v => { cfg.FixPosterWall = v; cfg.Save(); }));
+        var posterDescTb = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap };
+        if (secondaryBrush != null) posterDescTb.Foreground = secondaryBrush;
+        else posterDescTb.Opacity = 0.72;
+
+        void RefreshPosterStatsLabel()
+        {
+            var (pHits, pDl, pPending, _, pRec, pDel) = PosterWallPatches.GetDetailedStats();
+            string breakdown = PosterWallPatches.GetFailureBreakdownText();
+            posterDescTb.Text = $"IPv4 优先 + 代理/直连双路回退 + 豆瓣镜像轮换与 WebP→JPG 降级 + 后台自动补重试（主界面按 Ctrl+Shift+R 可随时一键重试）。\n"
+                              + $"本次会话：命中 {pHits} / 下载 {pDl} / 重试恢复 {pRec} / 待重试 {pPending} / 清理损坏 {pDel}"
+                              + (string.IsNullOrEmpty(breakdown) ? "" : $"（{breakdown}）");
+            btnRetryPosters.Content = FormatRetryPosterBtn(pPending);
+        }
+        RefreshPosterStatsLabel();
+
+        btnRetryPosters.Click += async (_, _) =>
+        {
+            if (PosterWallPatches.PendingFailedCount == 0)
+            {
+                btnRetryPosters.Content = "当前无失败海报";
+                return;
+            }
+            btnRetryPosters.IsEnabled = false;
+            var (tot, ok, rem) = await PosterWallPatches.RetryAllFailedAsync((done, total, recovered) =>
+            {
+                page.DispatcherQueue?.TryEnqueue(() =>
+                {
+                    btnRetryPosters.Content = $"重试中 {done}/{total} (成功 {recovered})";
+                });
+            });
+            btnRetryPosters.IsEnabled = true;
+            RefreshPosterStatsLabel();
+            btnRetryPosters.Content = rem == 0 ? $"已全部恢复 ({ok} 张)" : $"恢复 {ok}/{tot}，剩余 {rem}";
+        };
+
+        var posterRow = new Grid { ColumnSpacing = 16 };
+        posterRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        posterRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var posterLeft = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+        posterLeft.Children.Add(new TextBlock
+        {
+            Text = "海报墙空白修复（镜像轮换 + 代理回退 + 自动/手动重试）",
+            FontSize = 14,
+            FontWeight = FontWeights.Medium
+        });
+        posterLeft.Children.Add(posterDescTb);
+        Grid.SetColumn(posterLeft, 0);
+        var posterToggle = new ToggleSwitch
+        {
+            IsOn = cfg.FixPosterWall,
+            OnContent = "开",
+            OffContent = "关",
+            MinWidth = 0,
+            VerticalAlignment = VerticalAlignment.Center
+        };
+        posterToggle.Toggled += (_, _) => { cfg.FixPosterWall = posterToggle.IsOn; cfg.Save(); };
+        Grid.SetColumn(posterToggle, 1);
+        posterRow.Children.Add(posterLeft);
+        posterRow.Children.Add(posterToggle);
+        body.Children.Add(posterRow);
 
         body.Children.Add(MakeToggleRow(
             "详情页演员点击查看关联作品",
@@ -1053,11 +1116,33 @@ public static class SettingsUiPatches
             });
         }
         UpdateService.StateChanged += OnUpdateStateChanged;
-        page.Unloaded += (_, _) => UpdateService.StateChanged -= OnUpdateStateChanged;
+
+        void OnPosterStatsChanged()
+        {
+            if (!weakPage.TryGetTarget(out var target))
+            {
+                PosterWallPatches.StatsChanged -= OnPosterStatsChanged;
+                return;
+            }
+            target.DispatcherQueue?.TryEnqueue(() =>
+            {
+                try { RefreshPosterStatsLabel(); } catch { }
+            });
+        }
+        PosterWallPatches.StatsChanged += OnPosterStatsChanged;
+
+        page.Unloaded += (_, _) =>
+        {
+            UpdateService.StateChanged -= OnUpdateStateChanged;
+            PosterWallPatches.StatsChanged -= OnPosterStatsChanged;
+        };
 
         RefreshUpdateUi(UpdateService.CurrentSnapshot);
         return container;
     }
+
+    private static string FormatRetryPosterBtn(int pendingFailed)
+        => pendingFailed > 0 ? $"重试失败海报 ({pendingFailed})" : "重试失败海报";
 
     private static (bool Installed, int Count, string Summary) ReadShortcutBackupStatus()
     {

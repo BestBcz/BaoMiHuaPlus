@@ -43,9 +43,10 @@ public sealed class ModConfig
     /// </summary>
     public string CacheDirectory { get; set; } = string.Empty;
 
-    public int MinBufferSeconds { get; set; } = 2;
-    public int ResumeBufferSeconds { get; set; } = 8;
+    public int MinBufferSeconds { get; set; } = 1;
+    public int ResumeBufferSeconds { get; set; } = 6;
     public int MaxBufferSeconds { get; set; } = 300;
+    public bool FastSeekMode { get; set; } = true;
     public bool EnableBaiduStreamPool { get; set; } = false;
     public bool ShowBufferBarOnSeekBar { get; set; } = true;
     public bool AutoShowStatsHud { get; set; } = false;
