@@ -1,0 +1,17 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <PlatformTarget>x64</PlatformTarget>
+    <TargetFramework>net8.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>enable</Nullable>
+    <BaoMiHuaDir Condition="'$(BaoMiHuaDir)' == '' and Exists('C:\Program Files\Netease\BaoMiHua\BaoMiHua.dll')">C:\Program Files\Netease\BaoMiHua</BaoMiHuaDir>
+    <BaoMiHuaDir Condition="'$(BaoMiHuaDir)' == ''">D:\Netease\BaoMiHua</BaoMiHuaDir>
+  </PropertyGroup>
+  <ItemGroup>
+    <ProjectReference Include="..\src\BaoMiHuaPlus\BaoMiHuaPlus.csproj" />
+    <Reference Include="BaoMiHua" HintPath="$(BaoMiHuaDir)\BaoMiHua.dll" Private="false" />
+    <Reference Include="BaoMiHua.Core" HintPath="$(BaoMiHuaDir)\BaoMiHua.Core.dll" Private="false" />
+    <AssemblyMetadata Include="HostPath" Value="$(BaoMiHuaDir)" />
+  </ItemGroup>
+</Project>

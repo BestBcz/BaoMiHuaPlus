@@ -76,7 +76,7 @@ public static class ActorFilmographyPatches
 
     private static void PostfixQueryMoviesDetails(ref Task<NtHelperRecord.Movies_Detail_RES?> __result)
     {
-        if (__result == null) return;
+        if (__result == null || ActorIndexService.IsScanRequest) return;
         __result.ContinueWith(t =>
         {
             try
@@ -92,7 +92,7 @@ public static class ActorFilmographyPatches
 
     private static void PostfixQueryTVSeriesDetails(ref Task<NtHelperRecord.TVSeries_Detail_RES?> __result)
     {
-        if (__result == null) return;
+        if (__result == null || ActorIndexService.IsScanRequest) return;
         __result.ContinueWith(t =>
         {
             try

@@ -28,9 +28,11 @@ public static class PosterWallPatches
 
     private static readonly string[] DoubanMirrors = ["img2.doubanio.com", "img3.doubanio.com", "img1.doubanio.com", "img9.doubanio.com"];
 
-    private static readonly ConcurrentDictionary<string, string> MemoryUrlToPath = new(StringComparer.Ordinal);
-    private static readonly ConcurrentDictionary<string, InflightState> Inflight = new(StringComparer.Ordinal);
-    private static readonly ConcurrentDictionary<string, FailedPosterEntry> FailedEntries = new(StringComparer.Ordinal);
+    private static readonly object DownloadLock = new();
+    private static CancellationTokenSource _directory = new();
+    private static readonly Dictionary<string, InflightState> Inflight = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, FailedPosterEntry> FailedEntries = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly ConcurrentDictionary<string, (long Size, DateTime Modified)> Verified = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> HostSemaphores = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, int> DoubanMirrorScore = new(StringComparer.OrdinalIgnoreCase);
     private static readonly SemaphoreSlim GlobalDownloadGate = new(24, 24);
@@ -55,16 +57,15 @@ public static class PosterWallPatches
 
     private sealed class InflightState
     {
-        public readonly object Gate = new();
+        public Task<bool> Completion = null!;
         public readonly List<Action<string>> OnSuccess = new();
         public readonly List<Action> OnFail = new();
     }
 
     private sealed class FailedPosterEntry
     {
-        public readonly object Gate = new();
+        public required CancellationToken DirectoryToken { get; init; }
         public required string Url { get; init; }
-        public required ImageCacheService.ImageCacheType CacheType { get; init; }
         public required string CachePath { get; init; }
         public IReadOnlyDictionary<string, string>? ExtraHeaders { get; init; }
         public string Host { get; init; } = string.Empty;
@@ -116,51 +117,66 @@ public static class PosterWallPatches
 
         if (ModConfig.Current.FixPosterWall)
         {
-            _ = Task.Run(() => ScrubCorruptCacheFiles(CachePathPatches.GetCurrentImgCacheRoot()));
+            var token = _directory.Token;
+            string root = CachePathPatches.GetCurrentImgCacheRoot();
+            _ = Task.Run(async () =>
+            {
+                await Task.Delay(15000, token).ConfigureAwait(false);
+                await ScrubAsync(root, true, token).ConfigureAwait(false);
+            }, token);
         }
     }
 
     public static void ClearMemoryCache()
     {
-        MemoryUrlToPath.Clear();
+        CancellationTokenSource previous;
+        lock (DownloadLock)
+        {
+            previous = _directory;
+            _directory = new();
+            Inflight.Clear();
+            FailedEntries.Clear();
+            Verified.Clear();
+        }
+        previous.Cancel();
+        NotifyStatsChanged();
     }
 
-    public static int ScrubCorruptCacheFiles(string rootDir)
+    public static Task<int> ScrubCorruptCacheFilesAsync(string root)
+    {
+        var token = _directory.Token;
+        return Task.Run(() => ScrubAsync(root, false, token));
+    }
+
+    private static async Task<int> ScrubAsync(string root, bool idle, CancellationToken ct)
     {
         int removed = 0;
         try
         {
-            if (string.IsNullOrEmpty(rootDir) || !Directory.Exists(rootDir)) return 0;
-            foreach (var file in Directory.EnumerateFiles(rootDir, "*", SearchOption.AllDirectories))
+            if (!Directory.Exists(root) || File.GetAttributes(root).HasFlag(FileAttributes.ReparsePoint)) return 0;
+            var options = new EnumerationOptions { RecurseSubdirectories = true, AttributesToSkip = FileAttributes.ReparsePoint };
+            int scanned = 0;
+            foreach (var file in new DirectoryInfo(root).EnumerateFiles("*", options))
             {
-                try
+                if (idle && ++scanned % 16 == 0) await Task.Delay(100, ct).ConfigureAwait(false);
+                if (ct.IsCancellationRequested || (idle && !ModConfig.Current.FixPosterWall)) break;
+                if (file.Name.Length < 64 || !file.Name.Take(64).All(Uri.IsHexDigit)) continue;
+                if (file.Name.Length != 64)
                 {
-                    if (file.Contains(".tmp.", StringComparison.OrdinalIgnoreCase))
-                    {
-                        File.Delete(file);
-                        removed++;
-                        continue;
-                    }
-                    if (!IsValidCachedImageFile(file))
-                    {
-                        File.Delete(file);
-                        removed++;
-                        Interlocked.Increment(ref _statCorruptDeleted);
-                    }
+                    if (Regex.IsMatch(file.Name, @"^[0-9a-f]{64}\.tmp\.\d+\.\d+$") && DiskUsage.DeleteExpired(file)) removed++;
+                    continue;
                 }
-                catch { }
-            }
-            if (removed > 0)
-            {
-                MemoryUrlToPath.Clear();
-                ModLog.Info($"PosterWallPatches: scrubbed {removed} corrupt/temp image cache file(s) in {rootDir}");
-                NotifyStatsChanged();
+                if (Inspect(file.FullName) != ImageState.Invalid) continue;
+                lock (DownloadLock)
+                {
+                    if (ct.IsCancellationRequested || Inflight.ContainsKey(file.FullName)) continue;
+                    if (DeleteCorrupt(file.FullName)) removed++;
+                }
             }
         }
-        catch (Exception ex)
-        {
-            ModLog.Error("ScrubCorruptCacheFiles failed", ex);
-        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+        catch (Exception ex) { ModLog.Error("Poster cache scan failed", ex); }
+        if (removed > 0) NotifyStatsChanged();
         return removed;
     }
 
@@ -192,19 +208,8 @@ public static class PosterWallPatches
                 await retryPool.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    var (ok, reason) = await DownloadAndStoreAsync(entry.Url, entry.ExtraHeaders, entry.CachePath, useCache: true, isRetry: true, ct).ConfigureAwait(false);
-                    if (ok)
-                    {
-                        FailedEntries.TryRemove(entry.Url, out _);
-                        Interlocked.Increment(ref _statDownloaded);
-                        Interlocked.Increment(ref _statRetryRecovered);
+                    if (await RetryAsync(entry).WaitAsync(ct).ConfigureAwait(false))
                         Interlocked.Increment(ref succeeded);
-                        InvokeCallbacksSafe(entry);
-                    }
-                    else
-                    {
-                        entry.LastReason = reason;
-                    }
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
@@ -243,180 +248,139 @@ public static class PosterWallPatches
         Action? onDownloadFailed,
         ref Task<string?> __result)
     {
-        if (!ModConfig.Current.FixPosterWall)
+        if (!ModConfig.Current.FixPosterWall || !useCache)
         {
             return true;
         }
 
-        __result = FixedGetImageFileAsync(url, extraHeaders, imageCacheType, useCache, onDownloadCompleted, onDownloadFailed);
-        return false;
+        try
+        {
+            __result = FixedGetImageFileAsync(url, extraHeaders, imageCacheType, onDownloadCompleted, onDownloadFailed);
+            return false;
+        }
+        catch (Exception ex)
+        {
+            ModLog.Warn($"Poster hook skipped ({ex.GetType().Name})");
+            return true;
+        }
     }
 
     private static Task<string?> FixedGetImageFileAsync(
         string url,
         IReadOnlyDictionary<string, string>? extraHeaders,
         ImageCacheService.ImageCacheType cacheType,
-        bool useCache,
         Action<string>? onDownloadCompleted,
         Action? onDownloadFailed)
     {
-        if (string.IsNullOrWhiteSpace(url))
+        if (string.IsNullOrWhiteSpace(url)) return Task.FromResult<string?>(null);
+        var token = _directory.Token;
+        string path = ComputeCachePath(url, cacheType);
+        if (Verified.ContainsKey(path) && Inspect(path) == ImageState.Valid && !token.IsCancellationRequested)
         {
-            return Task.FromResult<string?>(null);
+            Interlocked.Increment(ref _statCacheHits);
+            return Task.FromResult<string?>(path);
         }
-
-        string cachePath = ComputeCachePath(url, cacheType);
-
-        if (useCache)
+        var request = new FailedPosterEntry
         {
-            if (MemoryUrlToPath.TryGetValue(url, out string? memPath))
-            {
-                if (File.Exists(memPath))
-                {
-                    Interlocked.Increment(ref _statCacheHits);
-                    return Task.FromResult<string?>(memPath);
-                }
-                MemoryUrlToPath.TryRemove(url, out _);
-            }
+            Url = url, CachePath = path, ExtraHeaders = extraHeaders,
+            DirectoryToken = token, Host = Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.Host : "unknown"
+        };
+        var task = JoinDownload(request, false, onDownloadCompleted, onDownloadFailed);
+        // Official callback consumers expect null on a miss. Await-only consumers need the final path.
+        return onDownloadCompleted == null ? WaitForPathAsync(task, path) : Task.FromResult<string?>(null);
+    }
 
-            if (File.Exists(cachePath))
+    private static async Task<string?> WaitForPathAsync(Task<bool> task, string path) =>
+        await task.ConfigureAwait(false) ? path : null;
+
+    private static Task<bool> RetryAsync(FailedPosterEntry entry) => JoinDownload(entry, true, null, null);
+
+    private static Task<bool> JoinDownload(FailedPosterEntry request, bool retry,
+        Action<string>? success, Action? failure)
+    {
+        lock (DownloadLock)
+        {
+            string path = request.CachePath;
+            if (request.DirectoryToken != _directory.Token) return Task.FromResult(false);
+            if (!Inflight.TryGetValue(path, out var state))
             {
-                if (IsValidCachedImageFile(cachePath))
-                {
-                    MemoryUrlToPath[url] = cachePath;
-                    FailedEntries.TryRemove(url, out _);
-                    Interlocked.Increment(ref _statCacheHits);
-                    return Task.FromResult<string?>(cachePath);
-                }
-                else
-                {
-                    try { File.Delete(cachePath); Interlocked.Increment(ref _statCorruptDeleted); } catch { }
-                    ModLog.Warn($"[PosterFix] Deleted corrupt cached image and re-downloading: {TruncateUrl(url)}");
-                }
+                if (retry && (!FailedEntries.TryGetValue(path, out var current) || current != request))
+                    return Task.FromResult(current == null);
+                state = new InflightState();
+                Inflight.Add(path, state);
+                state.Completion = Task.Run(() => RunDownloadAsync(request, state, retry));
+            }
+            if (success != null) state.OnSuccess.Add(success);
+            if (failure != null) state.OnFail.Add(failure);
+            return state.Completion;
+        }
+    }
+
+    private static async Task<bool> RunDownloadAsync(FailedPosterEntry request, InflightState state, bool retry)
+    {
+        string path = request.CachePath;
+        var ct = request.DirectoryToken;
+        bool ok = false;
+        string reason = "文件暂不可用";
+        try
+        {
+            ct.ThrowIfCancellationRequested();
+            var status = Inspect(path);
+            if (status == ImageState.Valid)
+            {
+                ok = true;
+                Interlocked.Increment(ref _statCacheHits);
+            }
+            else if (status == ImageState.Missing || (status == ImageState.Invalid && DeleteCorrupt(path)))
+            {
+                (ok, reason) = await DownloadAndStoreAsync(request.Url, request.ExtraHeaders, path, retry, ct).ConfigureAwait(false);
+                if (ok) Interlocked.Increment(ref _statDownloaded);
             }
         }
+        catch (Exception ex) { reason = ShortExceptionTag(ex); }
 
-        bool isOwner = false;
-        var state = Inflight.GetOrAdd(url, _ =>
+        lock (DownloadLock)
         {
-            isOwner = true;
-            return new InflightState();
-        });
-
-        lock (state.Gate)
-        {
-            if (onDownloadCompleted != null) state.OnSuccess.Add(onDownloadCompleted);
-            if (onDownloadFailed != null) state.OnFail.Add(onDownloadFailed);
-        }
-
-        if (!isOwner)
-        {
-            return Task.FromResult<string?>(null);
-        }
-
-        _ = Task.Run(async () =>
-        {
-            bool ok = false;
-            string reason = "未知错误";
-            try
-            {
-                (ok, reason) = await DownloadAndStoreAsync(url, extraHeaders, cachePath, useCache, isRetry: false, CancellationToken.None).ConfigureAwait(false);
-            }
-            catch (Exception ex)
-            {
-                reason = ShortExceptionTag(ex);
-                ModLog.Warn($"[PosterFix] Unhandled download error for {TruncateUrl(url)}: {ex.GetType().Name}: {ex.Message}");
-                ok = false;
-            }
-
-            Inflight.TryRemove(url, out _);
-
-            List<Action<string>> successCallbacks;
-            List<Action> failCallbacks;
-            lock (state.Gate)
-            {
-                successCallbacks = new List<Action<string>>(state.OnSuccess);
-                failCallbacks = new List<Action>(state.OnFail);
-            }
-
+            if (ct != _directory.Token) return false;
+            Inflight.Remove(path);
+            FailedEntries.TryGetValue(path, out var previous);
             if (ok)
             {
-                FailedEntries.TryRemove(url, out _);
-                Interlocked.Increment(ref _statDownloaded);
-                foreach (var cb in successCallbacks)
+                if (FailedEntries.TryRemove(path, out var recovered))
                 {
-                    try { cb(cachePath); }
-                    catch (Exception ex)
-                    {
-                        ModLog.Warn($"[PosterFix] onDownloadCompleted callback error: {ex.Message}");
-                    }
+                    Interlocked.Increment(ref _statRetryRecovered);
+                    state.OnSuccess.AddRange(recovered.SuccessCallbacks);
                 }
-                NotifyStatsChanged();
             }
             else
             {
                 Interlocked.Increment(ref _statFailed);
-                RecordFailedEntry(url, cacheType, cachePath, extraHeaders, reason, successCallbacks);
-                foreach (var cb in failCallbacks)
+                request.LastReason = reason;
+                if (previous != null && previous != request)
                 {
-                    try { cb(); }
-                    catch { }
+                    request.SuccessCallbacks.AddRange(previous.SuccessCallbacks);
+                    request.AutoRetryPasses = previous.AutoRetryPasses;
                 }
-                ScheduleGentleAutoRetry();
-                NotifyStatsChanged();
-            }
-        });
-
-        return Task.FromResult<string?>(null);
-    }
-
-    private static void RecordFailedEntry(
-        string url,
-        ImageCacheService.ImageCacheType cacheType,
-        string cachePath,
-        IReadOnlyDictionary<string, string>? extraHeaders,
-        string reason,
-        List<Action<string>> successCallbacks)
-    {
-        string host = Uri.TryCreate(url, UriKind.Absolute, out var u) ? u.Host : "unknown";
-        var entry = FailedEntries.GetOrAdd(url, _ => new FailedPosterEntry
-        {
-            Url = url,
-            CacheType = cacheType,
-            CachePath = cachePath,
-            ExtraHeaders = extraHeaders,
-            Host = host,
-            LastReason = reason
-        });
-
-        entry.LastReason = reason;
-        if (successCallbacks.Count > 0)
-        {
-            lock (entry.Gate)
-            {
-                // Keep latest few UI callbacks (avoid unbounded growth if user scrolls repeatedly)
-                foreach (var cb in successCallbacks)
-                {
-                    if (entry.SuccessCallbacks.Count >= 6) entry.SuccessCallbacks.RemoveAt(0);
-                    entry.SuccessCallbacks.Add(cb);
-                }
+                request.SuccessCallbacks.AddRange(state.OnSuccess);
+                if (request.SuccessCallbacks.Count > 32)
+                    request.SuccessCallbacks.RemoveRange(0, request.SuccessCallbacks.Count - 32);
+                FailedEntries[path] = request;
             }
         }
-    }
 
-    private static void InvokeCallbacksSafe(FailedPosterEntry entry)
-    {
-        List<Action<string>> cbs;
-        lock (entry.Gate)
+        if (!ok) ScheduleGentleAutoRetry();
+        if (ok)
         {
-            cbs = new List<Action<string>>(entry.SuccessCallbacks);
-            entry.SuccessCallbacks.Clear();
+            foreach (var cb in state.OnSuccess)
+                if (!ct.IsCancellationRequested) try { cb(path); } catch { }
         }
-        foreach (var cb in cbs)
+        else
         {
-            try { cb(entry.CachePath); }
-            catch (Exception ex) { ModLog.Warn($"[PosterFix] Retry UI callback error: {ex.Message}"); }
+            foreach (var cb in state.OnFail)
+                if (!ct.IsCancellationRequested) try { cb(); } catch { }
         }
+        NotifyStatsChanged();
+        return ok;
     }
 
     private static void ScheduleGentleAutoRetry()
@@ -442,20 +406,8 @@ public static class PosterWallPatches
                     await gate.WaitAsync().ConfigureAwait(false);
                     try
                     {
-                        if (!FailedEntries.ContainsKey(entry.Url)) return;
-                        var (ok, reason) = await DownloadAndStoreAsync(entry.Url, entry.ExtraHeaders, entry.CachePath, useCache: true, isRetry: true, CancellationToken.None).ConfigureAwait(false);
-                        if (ok)
-                        {
-                            FailedEntries.TryRemove(entry.Url, out _);
-                            Interlocked.Increment(ref _statDownloaded);
-                            Interlocked.Increment(ref _statRetryRecovered);
+                        if (await RetryAsync(entry).ConfigureAwait(false))
                             Interlocked.Increment(ref recovered);
-                            InvokeCallbacksSafe(entry);
-                        }
-                        else
-                        {
-                            entry.LastReason = reason;
-                        }
                     }
                     catch (Exception ex)
                     {
@@ -499,7 +451,6 @@ public static class PosterWallPatches
         string url,
         IReadOnlyDictionary<string, string>? extraHeaders,
         string cachePath,
-        bool useCache,
         bool isRetry,
         CancellationToken ct)
     {
@@ -526,8 +477,6 @@ public static class PosterWallPatches
                     return (false, reason);
                 }
 
-                if (!useCache) return (false, "未启用缓存");
-
                 string? dir = Path.GetDirectoryName(cachePath);
                 if (!string.IsNullOrEmpty(dir)) Directory.CreateDirectory(dir);
 
@@ -535,7 +484,12 @@ public static class PosterWallPatches
                 try
                 {
                     await File.WriteAllBytesAsync(tmpPath, bytes, ct).ConfigureAwait(false);
-                    File.Move(tmpPath, cachePath, overwrite: true);
+                    lock (DownloadLock)
+                    {
+                        if (ct != _directory.Token) throw new OperationCanceledException();
+                        File.Move(tmpPath, cachePath, overwrite: true);
+                        Verified.TryRemove(cachePath, out _);
+                    }
                 }
                 catch
                 {
@@ -543,7 +497,6 @@ public static class PosterWallPatches
                     throw;
                 }
 
-                MemoryUrlToPath[url] = cachePath;
                 return (true, string.Empty);
             }
             finally
@@ -570,7 +523,7 @@ public static class PosterWallPatches
         for (int i = 0; i < candidateUris.Count; i++)
         {
             var candidate = candidateUris[i];
-            int attemptsPerUri = isDouban ? (i == 0 ? 1 : 1) : (isRetry ? 2 : 3);
+            int attemptsPerUri = isDouban ? 1 : (isRetry ? 2 : 3);
 
             var (rawBytes, fetchReason, permanent404) = await FetchValidImageBytesAsync(candidate, extraHeaders, isDouban, attemptsPerUri, ct).ConfigureAwait(false);
             if (rawBytes == null || rawBytes.Length < 32)
@@ -946,22 +899,49 @@ public static class PosterWallPatches
         return Path.Combine(CachePathPatches.GetCurrentImgCacheRoot(), subFolder, hashHex);
     }
 
-    private static bool IsValidCachedImageFile(string path)
+    private enum ImageState { Missing, Busy, Invalid, Valid }
+
+    private static ImageState Inspect(string path)
     {
         try
         {
-            var fi = new FileInfo(path);
-            if (!fi.Exists || fi.Length < 32) return false;
-            byte[] head = new byte[16];
-            using var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
-            int n = fs.Read(head, 0, head.Length);
-            if (n < 12) return false;
-            return HasValidImageMagic(head);
+            var info = new FileInfo(path);
+            if (!info.Exists) return ImageState.Missing;
+            if (info.Attributes.HasFlag(FileAttributes.ReparsePoint)) return ImageState.Busy;
+            var stamp = (info.Length, info.LastWriteTimeUtc);
+            if (Verified.TryGetValue(path, out var previous) && previous == stamp) return ImageState.Valid;
+            using var fs = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Read);
+            if (!CheckHeader(fs)) return ImageState.Invalid;
+            Verified[path] = stamp;
+            return ImageState.Valid;
         }
-        catch
+        catch (FileNotFoundException) { return ImageState.Missing; }
+        catch { return ImageState.Busy; }
+    }
+
+    private static bool CheckHeader(FileStream fs)
+    {
+        if (fs.Length < 32) return false;
+        byte[] head = new byte[16];
+        fs.ReadExactly(head);
+        return HasValidImageMagic(head);
+    }
+
+    private static bool DeleteCorrupt(string path)
+    {
+        try
         {
-            return false;
+            // Recheck with an exclusive reader so an active writer never looks like a truncated image.
+            using (var fs = File.Open(path, FileMode.Open, FileAccess.Read, FileShare.Delete))
+            {
+                if (CheckHeader(fs)) return false;
+                File.Delete(path);
+            }
+            Verified.TryRemove(path, out _);
+            Interlocked.Increment(ref _statCorruptDeleted);
+            return true;
         }
+        catch { return false; }
     }
 
     private static bool HasValidImageMagic(byte[] data)

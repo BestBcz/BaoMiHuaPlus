@@ -296,8 +296,8 @@ public static class SettingsUiPatches
         {
             var snap = UpdateService.CurrentSnapshot;
             string dirLabel = string.IsNullOrEmpty(cfg.CacheDirectory) ? "默认" : "自定义";
-            string poolLabel = cfg.EnableBaiduStreamPool ? "流池开" : "流池关";
-            headerSummaryText.Text = $"缓存目录：{dirLabel} · 预缓冲 {cfg.MaxBufferSeconds}s · {poolLabel} · {snap.PatchSummary}";
+            string poolLabel = "流池" + BufferPolicy.PoolNames[(int)cfg.Pool];
+            headerSummaryText.Text = $"缓存目录：{dirLabel} · 预缓冲 {cfg.Buffer.Max}s · {poolLabel} · {snap.PatchSummary}";
 
             if (!string.IsNullOrEmpty(snap.PendingStagedVersion))
             {
@@ -743,23 +743,25 @@ public static class SettingsUiPatches
             diskUsageText.Opacity = 0.72;
         }
 
-        void RefreshDirLabels()
+        int dirGeneration = 0;
+        async void RefreshDirLabels()
         {
-            bool isDefault = string.IsNullOrEmpty(cfg.CacheDirectory);
-            string tempDir = ModConfig.GetEffectivePlaybackTempDir() ?? (Environment.GetEnvironmentVariable("TEMP") ?? "");
+            int generation = ++dirGeneration;
+            string tempDir = Environment.GetEnvironmentVariable("TEMP") ?? "";
             string imgDir = CachePathPatches.GetCurrentImgCacheRoot();
-            long freeBytes = CachePathPatches.GetFreeSpaceBytes(imgDir);
-            long ffBytes = CachePathPatches.GetDirectorySizeBytes(tempDir, "ffcache*");
-            long imgBytes = CachePathPatches.GetDirectorySizeBytes(imgDir);
-
-            dirInfoText.Text = isDefault
-                ? $"当前目录：默认（C 盘系统目录：{imgDir}）"
-                : $"当前目录：{cfg.CacheDirectory}";
-            diskUsageText.Text = $"目标磁盘可用空间：{CachePathPatches.FormatBytes(freeBytes)}  |  播放缓存：{CachePathPatches.FormatBytes(ffBytes)}  |  海报缓存：{CachePathPatches.FormatBytes(imgBytes)}"
-                               + (freeBytes >= 0 && freeBytes < 500L * 1024 * 1024 ? "  ⚠ 空间偏紧，建议改到其他磁盘" : "");
+            dirInfoText.Text = string.IsNullOrEmpty(cfg.CacheDirectory)
+                ? $"默认目录：{imgDir}" : $"当前目录：{cfg.CacheDirectory}";
+            diskUsageText.Text = "正在统计缓存…";
             RefreshHeaderSummary();
+            try
+            {
+                var (disk, images) = await Task.Run(() => (DiskUsage.Measure(tempDir), DiskUsage.Size(imgDir, "*", true)));
+                if (generation != dirGeneration) return;
+                diskUsageText.Text = $"播放盘可用：{CachePathPatches.FormatBytes(disk.FreeBytes)}  |  播放缓存：{CachePathPatches.FormatBytes(disk.PlaybackBytes)}  |  海报缓存：{CachePathPatches.FormatBytes(images)}{disk.Warning}";
+            }
+            catch (Exception ex) { ModLog.Error("Cache statistics failed", ex); }
         }
-        RefreshDirLabels();
+        expander.Expanding += (_, _) => RefreshDirLabels();
 
         var dirButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
 
@@ -801,18 +803,27 @@ public static class SettingsUiPatches
         };
 
         var btnClean = new Button { Content = "清理残留临时缓存" };
-        btnClean.Click += (_, _) =>
+        btnClean.Click += async (_, _) =>
         {
-            ModConfig.CleanupOrphanPlaybackTemp();
+            if (string.IsNullOrEmpty(cfg.CacheDirectory))
+            {
+                diskUsageText.Text = "仅清理自选目录中超过 24 小时且未被使用的播放缓存。系统临时目录保持不变。";
+                return;
+            }
+            btnClean.IsEnabled = false;
+            await Task.Run(ModConfig.CleanupOrphanPlaybackTemp);
+            btnClean.IsEnabled = true;
             RefreshDirLabels();
         };
 
         var btnScrubPosters = new Button { Content = "清理损坏海报" };
-        btnScrubPosters.Click += (_, _) =>
+        btnScrubPosters.Click += async (_, _) =>
         {
-            int n = PosterWallPatches.ScrubCorruptCacheFiles(CachePathPatches.GetCurrentImgCacheRoot());
+            btnScrubPosters.IsEnabled = false;
+            int n = await PosterWallPatches.ScrubCorruptCacheFilesAsync(CachePathPatches.GetCurrentImgCacheRoot());
+            btnScrubPosters.IsEnabled = true;
             RefreshDirLabels();
-            btnScrubPosters.Content = n > 0 ? $"已清理 {n} 张损坏海报" : "海报缓存均正常";
+            btnScrubPosters.Content = n > 0 ? $"已清理 {n} 张损坏海报" : "未发现可清理的海报";
         };
 
         var btnRetryPosters = new Button { Content = FormatRetryPosterBtn(PosterWallPatches.PendingFailedCount) };
@@ -834,78 +845,75 @@ public static class SettingsUiPatches
         // 4. Playback Pre-Buffer Policy
         // ============================================================
         var bufSection = new StackPanel { Spacing = 8 };
-        var maxBufLabel = new TextBlock
-        {
-            FontSize = 14,
-            FontWeight = FontWeights.Medium,
-            Text = FormatMaxBufLabel(cfg.MaxBufferSeconds)
-        };
+        var presetBox = new ComboBox { Header = "播放策略", MinWidth = 185 };
+        foreach (string label in BufferPolicy.Names) presetBox.Items.Add(label);
+        presetBox.SelectedIndex = (int)cfg.PlaybackPreset;
+        var maxBufLabel = new TextBlock { FontSize = 14, FontWeight = FontWeights.Medium };
         var maxBufSlider = new Slider
         {
-            Minimum = 60,
-            Maximum = 1200,
-            StepFrequency = 30,
-            Value = cfg.MaxBufferSeconds,
-            Width = 360,
+            Minimum = 30, Maximum = 1800, StepFrequency = 30, Width = 360,
             HorizontalAlignment = HorizontalAlignment.Left
         };
-        maxBufSlider.ValueChanged += (_, args) =>
-        {
-            int val = (int)Math.Round(args.NewValue);
-            cfg.MaxBufferSeconds = val;
-            cfg.Save();
-            maxBufLabel.Text = FormatMaxBufLabel(val);
-            RefreshHeaderSummary();
-        };
-
         var threshRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16 };
         var minBox = new NumberBox
         {
-            Header = "缓冲不足暂停阈值（秒）",
-            Value = cfg.MinBufferSeconds,
-            Minimum = 1,
-            Maximum = 30,
-            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
-            Width = 175
+            Header = "缓冲不足暂停阈值（秒）", Minimum = 1, Maximum = 30,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact, Width = 175
         };
         var resumeBox = new NumberBox
         {
-            Header = "重新缓冲恢复阈值（秒）",
-            Value = cfg.ResumeBufferSeconds,
-            Minimum = 2,
-            Maximum = 60,
-            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact,
-            Width = 175
+            Header = "重新缓冲恢复阈值（秒）", Minimum = 1, Maximum = 60,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact, Width = 175
+        };
+        bool updatingPolicy = false;
+        void RefreshPolicy()
+        {
+            updatingPolicy = true;
+            var policy = cfg.Buffer;
+            minBox.Value = policy.Min;
+            resumeBox.Value = policy.Resume;
+            maxBufSlider.Value = policy.Max;
+            maxBufLabel.Text = FormatMaxBufLabel(policy.Max);
+            minBox.IsEnabled = resumeBox.IsEnabled = maxBufSlider.IsEnabled = cfg.PlaybackPreset == BufferPreset.Custom;
+            updatingPolicy = false;
+            RefreshHeaderSummary();
+        }
+        void UpdateCustom(Action change)
+        {
+            if (updatingPolicy || cfg.PlaybackPreset != BufferPreset.Custom) return;
+            change();
+            cfg.Save();
+            RefreshPolicy();
+        }
+        RefreshPolicy();
+        presetBox.SelectionChanged += (_, _) =>
+        {
+            if (presetBox.SelectedIndex < 0) return;
+            cfg.PlaybackPreset = (BufferPreset)presetBox.SelectedIndex;
+            cfg.Save();
+            RefreshPolicy();
         };
         minBox.ValueChanged += (_, args) =>
         {
-            if (double.IsNaN(args.NewValue)) return;
-            cfg.MinBufferSeconds = (int)Math.Round(args.NewValue);
-            if (cfg.ResumeBufferSeconds < cfg.MinBufferSeconds)
-            {
-                cfg.ResumeBufferSeconds = cfg.MinBufferSeconds;
-                resumeBox.Value = cfg.ResumeBufferSeconds;
-            }
-            cfg.Save();
+            if (double.IsFinite(args.NewValue)) UpdateCustom(() => cfg.MinBufferSeconds = (int)Math.Round(args.NewValue));
         };
         resumeBox.ValueChanged += (_, args) =>
         {
-            if (double.IsNaN(args.NewValue)) return;
-            cfg.ResumeBufferSeconds = Math.Max(cfg.MinBufferSeconds, (int)Math.Round(args.NewValue));
-            cfg.Save();
+            if (double.IsFinite(args.NewValue)) UpdateCustom(() => cfg.ResumeBufferSeconds = (int)Math.Round(args.NewValue));
         };
+        maxBufSlider.ValueChanged += (_, args) =>
+            UpdateCustom(() => cfg.MaxBufferSeconds = (int)Math.Round(args.NewValue));
+
         threshRow.Children.Add(minBox);
         threshRow.Children.Add(resumeBox);
-
         var bufHint = new TextBlock
         {
-            Text = "官方默认最多提前缓存 120 秒、暂停阈值 2 秒。修改后对下次打开的视频生效（原盘建议设 300~600 秒；开启下方极速快进时，Seek 后起播阈值自动压至 1 秒）。",
-            FontSize = 12,
-            TextWrapping = TextWrapping.Wrap
+            Text = "策略在下次创建播放内核时生效。切回自定义可恢复之前的数值。F9 可查看已应用的参数和策略建议。",
+            FontSize = 12, TextWrapping = TextWrapping.Wrap
         };
         if (secondaryBrush != null) bufHint.Foreground = secondaryBrush;
         else bufHint.Opacity = 0.72;
-
+        bufSection.Children.Add(presetBox);
         bufSection.Children.Add(maxBufLabel);
         bufSection.Children.Add(maxBufSlider);
         bufSection.Children.Add(threshRow);
@@ -917,22 +925,34 @@ public static class SettingsUiPatches
         // 5. Feature Toggles
         // ============================================================
         body.Children.Add(MakeToggleRow(
-            "极速快进响应（免防抖 + 低阈值重播）",
-            "默认开启。单次点击进度条或快捷键跳转时跳过 60ms 防抖，并将 Seek 后内核最小起播阈值压至 1 秒以缩短已缓存片段切帧等待。",
-            cfg.FastSeekMode,
-            secondaryBrush,
-            v => { cfg.FastSeekMode = v; cfg.Save(); }));
+            "极速快进响应",
+            "单次跳转跳过 60 毫秒防抖，连续操作仍合并处理。缓冲阈值由播放策略控制。",
+            cfg.FastSeekMode, secondaryBrush, v => { cfg.FastSeekMode = v; cfg.Save(); }));
 
+        var poolBox = new ComboBox { Header = "百度网盘多连接流池", MinWidth = 185 };
+        foreach (string label in BufferPolicy.PoolNames) poolBox.Items.Add(label);
+        poolBox.SelectedIndex = (int)cfg.Pool;
+        poolBox.SelectionChanged += (_, _) =>
+        {
+            if (poolBox.SelectedIndex < 0) return;
+            cfg.BaiduStreamPoolMode = (PoolMode)poolBox.SelectedIndex;
+            cfg.Save();
+            RefreshHeaderSummary();
+        };
+        body.Children.Add(poolBox);
+        body.Children.Add(new TextBlock
+        {
+            Text = "智能模式仅用于百度原画直链，播放失败后在官方重试时关闭本次加速。开启模式持续使用多连接，可能触发限流。",
+            FontSize = 12, TextWrapping = TextWrapping.Wrap
+        });
         body.Children.Add(MakeToggleRow(
-            "百度网盘多线程流池加速（stream_pool）",
-            "默认关闭。开启后为百度网盘直链启用内核多连接流池，部分账号/时段可能触发百度限流或断流，按需开启。",
-            cfg.EnableBaiduStreamPool,
-            secondaryBrush,
-            v => { cfg.EnableBaiduStreamPool = v; cfg.Save(); RefreshHeaderSummary(); }));
+            "合并百度网盘字幕请求（实验性）",
+            "同一次起播中共享重复查询的字幕列表，失败后允许重新获取。默认关闭。",
+            cfg.MergeBaiduSubtitleRequests, secondaryBrush, v => { cfg.MergeBaiduSubtitleRequests = v; cfg.Save(); }));
 
         body.Children.Add(MakeToggleRow(
             "进度条显示已缓冲进度",
-            "在播放器底层轨道上叠加柔和浅灰色已缓冲区间（锚定真实时间轴，拖放滑块时不漂移、不虚长）。",
+            "根据内核缓冲时长和缓存命中情况估算浅灰区间，拖动时固定位置。",
             cfg.ShowBufferBarOnSeekBar,
             secondaryBrush,
             v => { cfg.ShowBufferBarOnSeekBar = v; cfg.Save(); }));
@@ -1029,14 +1049,29 @@ public static class SettingsUiPatches
         else idxStatus.Opacity = 0.78;
 
         var idxScanBtn = new Button { Content = "扫描媒体库建立演员索引" };
+        CancellationTokenSource? scanCancellation = null;
         idxScanBtn.Click += async (_, _) =>
         {
-            idxScanBtn.IsEnabled = false;
-            await ActorIndexService.ScanLibraryAsync(msg =>
+            if (scanCancellation != null)
             {
-                page.DispatcherQueue?.TryEnqueue(() => idxStatus.Text = msg);
-            });
-            idxScanBtn.IsEnabled = true;
+                scanCancellation.Cancel();
+                idxScanBtn.IsEnabled = false;
+                return;
+            }
+            using var cancellation = new CancellationTokenSource();
+            scanCancellation = cancellation;
+            idxScanBtn.Content = "取消扫描";
+            try
+            {
+                await ActorIndexService.ScanLibraryAsync(msg =>
+                    page.DispatcherQueue?.TryEnqueue(() => idxStatus.Text = msg), cancellation.Token);
+            }
+            finally
+            {
+                scanCancellation = null;
+                idxScanBtn.Content = "扫描媒体库建立演员索引";
+                idxScanBtn.IsEnabled = true;
+            }
         };
 
         var tmdbRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
@@ -1133,6 +1168,7 @@ public static class SettingsUiPatches
 
         page.Unloaded += (_, _) =>
         {
+            ++dirGeneration;
             UpdateService.StateChanged -= OnUpdateStateChanged;
             PosterWallPatches.StatsChanged -= OnPosterStatsChanged;
         };

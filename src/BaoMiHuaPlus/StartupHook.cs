@@ -33,7 +33,7 @@ internal sealed class StartupHook
 
             // Apply TEMP/TMP redirect as early as possible (before native DLLs load)
             ModConfig.ApplyTempRedirect();
-            ModConfig.CleanupOrphanPlaybackTemp();
+            _ = Task.Run(ModConfig.CleanupOrphanPlaybackTemp);
 
             // Must be in a separate non-inlined method so JIT resolves 0Harmony AFTER Resolving is registered
             InitBootstrap();

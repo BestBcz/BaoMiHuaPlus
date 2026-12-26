@@ -1,0 +1,182 @@
+using System.Runtime.CompilerServices;
+using System.Text.Json;
+using BaoMiHuaPlus;
+using BaoMiHuaPlus.Patches;
+using BaoMiHuaPlus.Services;
+using Filmly.Helpers;
+using Filmly.Playback;
+using Filmly.ViewModels;
+using HarmonyLib;
+using Subtitle = Filmly.Helpers.ResolutionsInfo.ResolutionSubtitle;
+using SubtitleResult = (bool Success, System.Collections.Generic.IList<Filmly.Helpers.ResolutionsInfo.ResolutionSubtitle>? List);
+using ModelResult = (bool Success, string? Message, Filmly.ViewModels.MediaViewModel? Model);
+
+internal static partial class Program
+{
+    private static void TestPolicy()
+    {
+        var timer = RuntimeHelpers.GetUninitializedObject(typeof(Filmly.Controls.Managers.SeekBarTimerManager));
+        var schedule = AccessTools.Method(typeof(PlaybackCachePatches), "PrefixScheduleSeek");
+        bool Debounce()
+        {
+            object[] arguments = [timer, true];
+            schedule.Invoke(null, arguments);
+            return (bool)arguments[1];
+        }
+        ModConfig.Current.FastSeekMode = true;
+        Check(!Debounce() && Debounce(), "single seek immediate, repeated seek debounced");
+        ModConfig.Current.FastSeekMode = false;
+        Check(Debounce(), "disabled fast seek preserves host debounce");
+        var legacy = JsonSerializer.Deserialize<ModConfig>("""{"MinBufferSeconds":2,"ResumeBufferSeconds":8,"EnableBaiduStreamPool":true}""")!;
+        legacy.Sanitize();
+        Check(legacy.FastSeekMode && legacy.Pool == PoolMode.On && legacy.Buffer == new BufferPolicy(2,8,300), "legacy config + fast seek");
+        legacy.BaiduStreamPoolMode = PoolMode.Smart;
+        legacy.Sanitize();
+        Check(legacy.Pool == PoolMode.Smart && !legacy.EnableBaiduStreamPool, "smart mode disabled on downgrade");
+        legacy.PlaybackPreset = BufferPreset.UltraHD;
+        Check(legacy.Buffer == new BufferPolicy(3,12,900) && legacy.MinBufferSeconds == 2, "preset preserves custom values");
+        legacy.PlaybackPreset = BufferPreset.Stable;
+        Check(legacy.Buffer == new BufferPolicy(4,15,600), "stable preset");
+        legacy.PlaybackPreset = BufferPreset.Fast;
+        Check(legacy.Buffer == new BufferPolicy(1,3,180), "fast preset");
+        legacy.PlaybackPreset = BufferPreset.Balanced;
+        Check(legacy.Buffer == new BufferPolicy(2,8,300), "balanced preset");
+        Check(BufferPolicy.Recommend(1,3,4) == "弱网稳定" && BufferPolicy.Recommend(9e6,7e6,30) == "4K 原盘", "recommendation");
+        const string direct = "https://d.pcs.baidu.com/file?test";
+        PoolDecision Smart(string url, bool original = true, bool retry = false, bool native = false) =>
+            StreamPolicy.Decide(PoolMode.Smart, native, url, "pan.baidu.com", original, retry);
+        Check(Smart(direct) == PoolDecision.Smart && Smart(direct, retry:true) == PoolDecision.Fallback, "Baidu fallback on retry");
+        Check(Smart(direct, false) == PoolDecision.Off && Smart("https://cdn.115.com/file", native:true) == PoolDecision.Native, "keep transcodes and 115 native");
+        Check(StreamPolicy.Decide(PoolMode.On, false, direct, null, false, true) == PoolDecision.Forced
+            && StreamPolicy.Decide(PoolMode.Off, false, direct, null, true, false) == PoolDecision.Off, "manual pool modes");
+        foreach (var url in new[] { "https://d.pcs.baidu.com/index.M3U8?x", "https://a.baidupcs.com/a.mpd", "https://webdav.local/?baidu.com",
+            "https://notbaidu.com/video", "smb://server/video", "file:///test.mkv" })
+            Check(Smart(url) == PoolDecision.Off, "skip " + url);
+    }
+
+    private static void TestMetrics()
+    {
+        var m = new PlaybackMetrics(1100, 1000);
+        m.Loaded(1150); m.Buffering(1200); m.Playing(1500);
+        Check(m.LoadMs == 50 && m.StartupMs == 500 && m.Stalls == 0, "startup not a stall");
+        m.Buffering(2000); m.Buffering(2100); m.Playing(2300);
+        m.Seek(2500, 120); m.Buffering(2501); m.Position(2510, 20); m.Playing(2600);
+        Check(m.LastSeekMs == -1, "stale position ignored");
+        m.Position(2750,120);
+        Check(m.LastSeekMs == 250 && m.WaitingMs(3000) == 300 && m.Stalls == 1, "seek and stalls separated");
+        m.Seek(3500, 35); m.Position(3510, 35); m.Buffering(3520); m.Fail(3600);
+        Check(m.ErrorStage == "缓冲", "error stage");
+        var longRun = new PlaybackMetrics(0, 0);
+        longRun.Playing(0);
+        for (int i = 1; i <= 18000; i++)
+        {
+            long now = i * 100;
+            if (i % 3000 == 100) longRun.Buffering(now);
+            if (i % 3000 == 120) longRun.Playing(now);
+            longRun.Position(now, i / 10d);
+        }
+        Check(longRun.Stalls == 6 && longRun.WaitingMs(1800000) == 12000, "30 minute simulated event sequence");
+        var range = new BufferRange();
+        var before = range.Sample(10, 60, 300, 1000, 1, false);
+        range.Seek(40, 2000, 1);
+        Check(range.Sample(40, 60, 300, 2200, 1, false) == before, "ignore delayed buffer stats");
+        Check(range.Sample(40, 30, 300, 3400, 2, false) == (10d,70d), "hit preserves range");
+        range.Seek(50, 4000, 2);
+        Check(range.Sample(50, 10, 300, 5300, 2, false) == (50d,60d), "miss reanchors range");
+        Check(range.Sample(230, 10, 300, 5500, 2, true) == (50d,60d), "drag anchored");
+        Check(new BufferRange().Sample(0, 0, 300, 5600, 2, false) == null, "new session isolated");
+    }
+
+    private static int _requests;
+    private static bool _failFirst;
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<SubtitleResult> Fetch(object _, PlayRelatedInfo info)
+    {
+        int n = Interlocked.Increment(ref _requests);
+        await Task.Delay(20);
+        return _failFirst && n == 1 ? (false, null) : (true, new List<Subtitle> { new("zh", new Uri("file:///example.srt")) });
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<ModelResult> Prepare(PlayRelatedInfo info)
+    {
+        AccessTools.Method(typeof(PreparationPatches), "AddressReady").Invoke(null, [info]);
+        var first = Fetch(new(), info);
+        await Task.Yield();
+        var second = Fetch(new(), info);
+        var results = await Task.WhenAll(first, second);
+        if (_failFirst)
+        {
+            Check(!results[0].Success && (await Fetch(new(), info)).Success, "failed subtitles can retry");
+        }
+        else
+        {
+            Check(results.All(r => r.Success) && results[0].List![0] != results[1].List![0], "subtitle results independent");
+            Check((await Fetch(new(), info)).Success, "sequential subtitle lookup");
+        }
+        return (true, null, new MediaViewModel(new Uri("https://d.pcs.baidu.com/file")) { PlayRelatedInfo = info });
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static Task<ModelResult> Retry(MediaViewModel model) => Prepare(model.PlayRelatedInfo!);
+
+    // This test process has no WinUI dispatcher or host DI container. Only source binding is exercised.
+    private static bool SkipTrackSetup() => false;
+
+    // Exercise the same native load prefix as the real hook without sending a network request.
+    private static bool Load(PlaybackItem item, bool native = false)
+    {
+        var player = (MediaPlayerKitPlayer)RuntimeHelpers.GetUninitializedObject(typeof(MediaPlayerKitPlayer));
+        var nativeField = AccessTools.Field(typeof(MediaPlayerKitPlayer), "BxT");
+        var wrapper = RuntimeHelpers.GetUninitializedObject(nativeField.FieldType);
+        GC.SuppressFinalize(wrapper);
+        nativeField.SetValue(player, wrapper);
+        AccessTools.Field(typeof(MediaPlayerKitPlayer), "BYB").SetValue(player, item);
+        var hooks = typeof(PlaybackCachePatches);
+        AccessTools.Method(hooks, "PostfixPlayerCtor").Invoke(null, [player]);
+        AccessTools.Method(hooks, "BeforePlay").Invoke(null, [player]);
+        object?[] args = [wrapper, item.Mrl, "pan.baidu.com", native, null];
+        AccessTools.Method(hooks, "PrefixLoadMediaEx").Invoke(null, args);
+        return (bool)args[3]!;
+    }
+
+    private static async Task TestPreparation()
+    {
+        var h = new Harmony("local.baomihua.subtitle-tests");
+        foreach (var type in new[] { typeof(Filmly.Playback.MediaAudioTrackList), typeof(Filmly.Playback.MediaSubtitleTrackList) })
+            h.Patch(AccessTools.Constructor(type, Type.EmptyTypes), prefix: new HarmonyMethod(typeof(Program), nameof(SkipTrackSetup)));
+        void Hook(string name, string before, string after) => h.Patch(AccessTools.Method(typeof(Program), name),
+            new HarmonyMethod(typeof(PreparationPatches), before), new HarmonyMethod(typeof(PreparationPatches), after));
+        Hook(nameof(Prepare), "Begin", "End");
+        Hook(nameof(Fetch), "BeforeSubtitles", "AfterSubtitles");
+        Hook(nameof(Retry), "BeginPlay", "EndPlay");
+        var info = (PlayRelatedInfo)RuntimeHelpers.GetUninitializedObject(typeof(PlayRelatedInfo));
+        ModConfig.Current.MergeBaiduSubtitleRequests = true;
+        var results = await Task.WhenAll(Prepare(info), Prepare(info));
+        var model = results[0].Model!;
+        var item = model.PlaybackItem.Value;
+        var source = PreparationPatches.Lookup(item);
+        Check(_requests == 2 && source?.Timing?.Merged == 2, "one fetch per overlapping preparation");
+        ModConfig.Current.BaiduStreamPoolMode = PoolMode.Smart;
+        Check(Load(item!) && source!.Timing!.SmartPoolUsed, "native load prefix enables smart pool for original");
+        model.IsEncounterFatalError = true;
+        var retry = (await Retry(model)).Model!;
+        Check(PreparationPatches.Lookup(retry.PlaybackItem.Value)?.Timing?.Fallback == true, "official retry inherits fallback");
+        Check(!Load(retry.PlaybackItem.Value!), "smart mode disabled during retry");
+        model.IsEncounterFatalError = false;
+        var normal = (await Retry(model)).Model!;
+        Check(PreparationPatches.Lookup(normal.PlaybackItem.Value)?.Timing?.Fallback == false, "new play resets fallback");
+        Check(Load(normal.PlaybackItem.Value!), "fresh play restores smart mode");
+        Check(Load(new PlaybackItem("https://115.com/data"), true), "native pool kept at load");
+        _requests = 0;
+        _failFirst = true;
+        await Prepare(info);
+        Check(_requests == 2, "only failed group refetched");
+        _requests = 0;
+        _failFirst = false;
+        ModConfig.Current.MergeBaiduSubtitleRequests = false;
+        await Prepare(info);
+        Check(_requests == 3, "experimental option off");
+    }
+}

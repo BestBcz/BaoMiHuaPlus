@@ -51,10 +51,17 @@ public static class ActorIndexService
     public static readonly string IndexPath = Path.Combine(ModConfig.ModRootDir, "actor_index.json");
     private static readonly object StoreLock = new();
     private static ActorIndexStore? _store;
-    private static volatile bool _isScanning;
+    private static int _isScanning;
+    private static readonly AsyncLocal<bool> ScanContext = new();
+    internal static bool IsScanRequest => ScanContext.Value;
+    private static readonly object WriterLock = new();
+    private static readonly Timer FlushTimer = new(_ => FlushPending(), null, Timeout.Infinite, Timeout.Infinite);
+    private static int _dirty;
+
+    static ActorIndexService() => AppDomain.CurrentDomain.ProcessExit += (_, _) => FlushPending();
     private static readonly ConcurrentDictionary<string, List<ActorWorkItem>> TmdbCreditsCache = new(StringComparer.Ordinal);
 
-    public static bool IsScanning => _isScanning;
+    public static bool IsScanning => Volatile.Read(ref _isScanning) != 0;
 
     private static ActorIndexStore GetStore()
     {
@@ -85,21 +92,35 @@ public static class ActorIndexService
         }
     }
 
-    private static void SaveStore()
+    // Caller holds StoreLock. The deadline starts with the first change, not the last.
+    private static void MarkDirty()
     {
-        lock (StoreLock)
+        if (++_dirty == 1) FlushTimer.Change(5000, Timeout.Infinite);
+        if (_dirty == 25) FlushTimer.Change(0, Timeout.Infinite);
+    }
+
+    internal static void FlushPending()
+    {
+        lock (WriterLock)
         {
-            if (_store == null) return;
+            ActorIndexStore snapshot;
+            lock (StoreLock)
+            {
+                if (_store == null || _dirty == 0) return;
+                snapshot = new() { Media = new(_store.Media, StringComparer.Ordinal) };
+                _dirty = 0;
+                FlushTimer.Change(Timeout.Infinite, Timeout.Infinite);
+            }
             try
             {
                 Directory.CreateDirectory(ModConfig.ModRootDir);
-                string tmp = IndexPath + ".tmp";
-                var json = JsonSerializer.Serialize(_store, new JsonSerializerOptions { WriteIndented = false });
-                File.WriteAllText(tmp, json);
+                string tmp = IndexPath + "." + Environment.ProcessId + ".tmp";
+                File.WriteAllText(tmp, JsonSerializer.Serialize(snapshot));
                 File.Move(tmp, IndexPath, overwrite: true);
             }
             catch (Exception ex)
             {
+                lock (StoreLock) MarkDirty();
                 ModLog.Error("ActorIndexService: failed to save actor_index.json", ex);
             }
         }
@@ -146,8 +167,8 @@ public static class ActorIndexService
                     }).ToList()
             };
             store.Media[key] = item;
+            MarkDirty();
         }
-        SaveStore();
     }
 
     public static void IndexTVSeriesDetail(NtHelperRecord.TVSeries_Detail_RES.Data? data, string? fallbackPoster = null)
@@ -207,8 +228,8 @@ public static class ActorIndexService
                 Crew = crewDict.Values.ToList()
             };
             store.Media[key] = item;
+            MarkDirty();
         }
-        SaveStore();
     }
 
     public static bool TryGetLibraryItem(int mediaType, string tmdbId, out IndexedMedia? media)
@@ -305,18 +326,19 @@ public static class ActorIndexService
 
     public static async Task<(int totalInLibrary, int newlyIndexed)> ScanLibraryAsync(Action<string>? onProgress = null, CancellationToken ct = default)
     {
-        if (_isScanning)
+        if (Interlocked.CompareExchange(ref _isScanning, 1, 0) != 0)
         {
             onProgress?.Invoke("正在扫描中，请稍候...");
             return (0, 0);
         }
 
-        _isScanning = true;
+        ScanContext.Value = true;
         int totalDiscovered = 0;
         int newlyIndexed = 0;
 
         try
         {
+            ct.ThrowIfCancellationRequested();
             onProgress?.Invoke("正在获取媒体库列表...");
             var targets = new List<(string albumName, string albumId, string albumType)>();
 
@@ -400,7 +422,10 @@ public static class ActorIndexService
                     {
                         // Update poster/title if better
                         if (string.IsNullOrEmpty(existing.PosterUrl) && !string.IsNullOrEmpty(kv.Value.poster))
+                        {
                             existing.PosterUrl = kv.Value.poster;
+                            MarkDirty();
+                        }
                         if (existing.Crew == null || existing.Crew.Count == 0)
                             toFetch.Add(kv.Value);
                     }
@@ -415,11 +440,11 @@ public static class ActorIndexService
                             Year = kv.Value.year,
                             Vote = kv.Value.vote
                         };
+                        MarkDirty();
                         toFetch.Add(kv.Value);
                     }
                 }
             }
-            SaveStore();
 
             ModLog.Info($"ScanLibraryAsync: discovered={totalDiscovered}, needCrewFetch={toFetch.Count}");
 
@@ -459,14 +484,18 @@ public static class ActorIndexService
                 finally
                 {
                     int cur = Interlocked.Increment(ref done);
-                    onProgress?.Invoke($"正在建立演员索引：{cur} / {toFetch.Count}（共 {totalDiscovered} 部影片）...");
                     sem.Release();
+                    onProgress?.Invoke($"正在建立演员索引：{cur} / {toFetch.Count}（共 {totalDiscovered} 部影片）...");
                 }
             }).ToList();
 
             await Task.WhenAll(tasks).ConfigureAwait(false);
-            SaveStore();
+            ct.ThrowIfCancellationRequested();
             onProgress?.Invoke($"索引完成：库中共 {totalDiscovered} 部影片，本次新增 {newlyIndexed} 部演职员信息。");
+        }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            onProgress?.Invoke($"扫描已取消，已更新 {newlyIndexed} 部影片");
         }
         catch (Exception ex)
         {
@@ -475,7 +504,9 @@ public static class ActorIndexService
         }
         finally
         {
-            _isScanning = false;
+            ScanContext.Value = false;
+            try { await Task.Run(FlushPending).ConfigureAwait(false); }
+            finally { Volatile.Write(ref _isScanning, 0); }
         }
 
         return (totalDiscovered, newlyIndexed);

@@ -1,15 +1,18 @@
 using System.Reflection;
+using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
 using BaoMiHuaPlus.Services;
 using Filmly.Controls;
 using Filmly.Controls.Managers;
 using Filmly.Playback;
+using Filmly.ViewModels;
 using HarmonyLib;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
+using Windows.Media.Playback;
 using Windows.System;
 using Windows.UI;
 
@@ -17,36 +20,61 @@ namespace BaoMiHuaPlus.Patches;
 
 public static class PlaybackCachePatches
 {
-    private static WeakReference<MediaPlayerKitPlayer>? _activePlayerRef;
-    private static volatile bool _lastStreamPoolEnabled;
-    private static volatile bool _lastStreamPoolForcedByMod;
-    private static string _lastLoadedUrlHost = string.Empty;
+    private sealed class PlayerState
+    {
+        internal MediaPlayerKitPlayer? Player;
+        internal volatile Session? Active;
+        internal bool SoftwareFallback;
+        internal bool Replaying;
+        internal TimeSpan LastGoodPosition;
+    }
 
-    // Timeline-anchored cache window state (in media seconds), immune to slider drag/seek jumps
-    private static readonly object CacheTrackLock = new();
-    private static double _trackedDurationSec;
-    private static double _cachedStartSec = -1;
-    private static double _cachedEndSec = -1;
-    private static double _lastNativePosSec = -1;
-    private static long _lastSeekEventTickMs;
-    private static double _pendingSeekTargetSec = -1;
-    private static bool _seekLandedInCache;
-    private static long _lastScheduleSeekTickMs;
+    private sealed class Kernel
+    {
+        internal BufferPolicy? Policy;
+        internal PlayerState? Owner;
+    }
 
-    private static volatile bool _isDraggingSeekBar;
+    private sealed class Session(PlaybackItem item, long now, long startAt)
+    {
+        internal readonly PlaybackItem Item = item;
+        internal readonly PlaybackMetrics Metrics = new(now, startAt);
+        internal readonly BufferRange Range = new();
+        internal readonly string Temp = Environment.GetEnvironmentVariable("TEMP") ?? "";
+        internal PoolDecision Pool;
+        internal long Id;
+        internal PreparationPatches.Preparation? Preparation;
+        internal bool Closed;
+        // The host leaves the old statistics fields populated until the new item reports data.
+        internal (double Down, double Need, double Ahead) InitialSample;
+        private volatile bool Fresh;
+        internal bool HasFreshSample((double Down, double Need, double Ahead) current)
+        {
+            if (current != InitialSample) Fresh = true;
+            return Fresh;
+        }
+    }
 
-    // Reflection caches for a.aI (player creation options) & a.ai (native wrapper)
-    private static FieldInfo? _optMinBuf;     // VJ (int)
-    private static FieldInfo? _optResumeBuf;  // Vj (int)
-    private static FieldInfo? _optMaxBuf;     // VK (int)
-    private static MethodInfo? _mNativeGetTime; // a.ai.P() -> pk_player_get_time
+    private sealed class SeekInput { internal long Last; internal bool Dragging; }
+    private static readonly ConditionalWeakTable<MediaPlayerKitPlayer, PlayerState> Players = new();
+    private static readonly ConditionalWeakTable<object, Kernel> Kernels = new();
+    private static readonly ConditionalWeakTable<object, SeekInput> Inputs = new();
+    private static PlayerState State(MediaPlayerKitPlayer player) => Players.GetValue(player, _ => new());
+    private static Kernel Native(object wrapper) => Kernels.GetValue(wrapper, _ => new());
+    private static SeekInput Input(object owner) => Inputs.GetValue(owner, _ => new());
 
-    // Reflection caches for MediaPlayerKitPlayer live buffer fields
+    private static FieldInfo? _optMinBuf, _optResumeBuf, _optMaxBuf;
+    private static MethodInfo? _mNativeGetTime;
     private static readonly FieldInfo? F_NativeWrapper = AccessTools.Field(typeof(MediaPlayerKitPlayer), "BxT");
     private static readonly FieldInfo? F_StatsLock = AccessTools.Field(typeof(MediaPlayerKitPlayer), "BYh");
     private static readonly FieldInfo? F_BufferedSec = AccessTools.Field(typeof(MediaPlayerKitPlayer), "BYk");
-    private static readonly FieldInfo? F_TargetSec = AccessTools.Field(typeof(MediaPlayerKitPlayer), "BYL");
-    private static readonly FieldInfo? F_TotalBytes = AccessTools.Field(typeof(MediaPlayerKitPlayer), "BYl");
+    private static readonly FieldInfo? F_Down = AccessTools.Field(typeof(MediaPlayerKitPlayer), "BYJ");
+    private static readonly FieldInfo? F_Need = AccessTools.Field(typeof(MediaPlayerKitPlayer), "BYj");
+    private static readonly FieldInfo? F_SeekManager = AccessTools.Field(typeof(SeekBarViewModel), "Tc");
+    private static readonly FieldInfo? F_SeekPlayer = AccessTools.Field(typeof(SeekBarMediaManager), "adw");
+    private static readonly FieldInfo? F_ElementModel = AccessTools.Field(typeof(PlayerElement), "acg");
+    private static readonly FieldInfo? F_Software = AccessTools.Field(typeof(MediaPlayerKitPlayer), "Bxu");
+    private static bool _eventsReady, _canReplay;
 
     // Reflection caches for PlayerElement HUD
     private static readonly FieldInfo? F_HudBorder = AccessTools.Field(typeof(PlayerElement), "acK");
@@ -62,237 +90,289 @@ public static class PlaybackCachePatches
 
     public static void Install(Harmony harmony, Assembly baoMiHuaAsm)
     {
-        bool bufferPolicyOk = false;
-        bool streamPoolOk = false;
-        bool statsHudOk = false;
-        bool hotkeysOk = false;
-        bool seekBarOk = false;
+        bool Group(string id, string name, Action<PatchGroup> setup) =>
+            PatchGroup.Install(harmony, typeof(PlaybackCachePatches), id, name, setup);
+        var options = baoMiHuaAsm.GetType("a.aI");
+        var native = baoMiHuaAsm.GetType("a.ai");
+        var player = typeof(MediaPlayerKitPlayer);
+        Group("playback_buffer", "播放预缓冲策略", group =>
+        {
+            if (options == null || native == null) throw new TypeLoadException("PlayerKit options");
+            _optMinBuf = AccessTools.Field(options, "VJ");
+            _optResumeBuf = AccessTools.Field(options, "Vj");
+            _optMaxBuf = AccessTools.Field(options, "VK");
+            if (new[] { _optMinBuf, _optResumeBuf, _optMaxBuf }.Any(f => f?.FieldType != typeof(int)))
+                throw new MissingFieldException("Buffer thresholds");
+            var method = AccessTools.DeclaredMethod(native, "A", [options]);
+            if (method?.ReturnType != native) throw new MissingMethodException("PlayerKit create");
+            group.Add(method, nameof(PrefixCreateNativePlayer), nameof(AfterCreate));
+        });
+        _eventsReady = Group("playback_events", "起播、跳转和卡顿统计", group =>
+        {
+            if (native == null || F_NativeWrapper?.FieldType != native) throw new MissingFieldException("PlayerKit wrapper");
+            group.Add(AccessTools.Constructor(player, Type.EmptyTypes), postfix: nameof(PostfixPlayerCtor));
+            group.Add(AccessTools.Method(player, "Play", Type.EmptyTypes), nameof(BeforePlay));
+            group.Add(AccessTools.PropertySetter(player, nameof(MediaPlayerKitPlayer.Position)), nameof(PrefixSetPlayerPosition));
+            group.Add(AccessTools.Method(player, "Unload", Type.EmptyTypes), nameof(CloseSession));
+            group.Add(AccessTools.Method(player, "Dispose", Type.EmptyTypes), nameof(CloseSession));
+        });
+        Group("baidu_streampool", "网盘流池与加载计时", group =>
+        {
+            if (native == null) throw new TypeLoadException("PlayerKit");
+            group.Add(AccessTools.DeclaredMethod(native, "A", [typeof(string), typeof(string), typeof(string), typeof(bool)]),
+                nameof(PrefixLoadMediaEx), nameof(AfterLoad));
+        });
+        Group("fast_seek", "单次快进免防抖", group =>
+            group.Add(AccessTools.Method(typeof(SeekBarTimerManager), "ScheduleSeek", [typeof(Action), typeof(bool)]),
+                nameof(PrefixScheduleSeek)));
+        Group("stats_hud", "监控浮层与快捷键", group =>
+        {
+            if (F_HudBorder?.FieldType != typeof(Border) || M_HudStart == null || M_HudStop == null)
+                throw new MissingFieldException("HUD");
+            var stats = AccessTools.DeclaredMethod(player, "c", Type.EmptyTypes);
+            if (stats?.ReturnType != typeof(string)) throw new MissingMethodException("HUD text");
+            group.Add(stats, postfix: nameof(PostfixPlayerStatsText));
+            group.Add(AccessTools.Constructor(typeof(PlayerElement), Type.EmptyTypes), postfix: nameof(PostfixPlayerElementCtor));
+        });
+        _canReplay = Group("software_replay", "渲染降级后兼容重播", group =>
+        {
+            var downgrade = AccessTools.DeclaredMethod(player, "C", Type.EmptyTypes);
+            if (!_eventsReady || F_Software?.FieldType != typeof(bool) || F_ElementModel?.FieldType != typeof(PlayerElementViewModel)
+                || downgrade?.ReturnType != typeof(void) || !ModMetadata.SupportedBaoMiHuaVersions.Contains(baoMiHuaAsm.GetName().Version?.ToString(3)))
+                throw new MissingMethodException("Software rendering fallback");
+            group.Add(downgrade, nameof(BeforeDowngrade), nameof(AfterDowngrade));
+        });
+        Group("seekbar_buffer", "进度条预缓冲条", group =>
+        {
+            if (!_eventsReady || F_SeekSlider?.FieldType != typeof(Slider) || F_StatsLock == null
+                || F_BufferedSec?.FieldType != typeof(double) || F_SeekManager?.FieldType != typeof(SeekBarMediaManager)
+                || F_SeekPlayer?.FieldType != typeof(IMediaPlayer)) throw new MissingFieldException("SeekBar binding");
+            _mNativeGetTime = AccessTools.DeclaredMethod(native, "P", Type.EmptyTypes);
+            group.Add(AccessTools.Method(typeof(SeekBarMediaManager), "OnSeekBarPointerEvent", [typeof(bool)]),
+                nameof(PrefixOnSeekBarPointerEvent));
+            group.Add(AccessTools.Constructor(typeof(SeekBar), Type.EmptyTypes), postfix: nameof(PostfixSeekBarCtor));
+        });
+    }
 
+    private static void PrefixCreateNativePlayer(object? __0, out BufferPolicy? __state)
+    {
+        __state = null;
+        if (__0 == null) return;
         try
         {
-            var typeAI = baoMiHuaAsm.GetType("a.aI", throwOnError: false);
-            var typeAi = baoMiHuaAsm.GetType("a.ai", throwOnError: false);
+            var policy = ModConfig.Current.Buffer;
+            _optMinBuf!.SetValue(__0, policy.Min);
+            _optResumeBuf!.SetValue(__0, policy.Resume);
+            _optMaxBuf!.SetValue(__0, policy.Max);
+            __state = policy;
+        }
+        catch (Exception ex) { ModLog.Error("Buffer policy unavailable", ex); }
+    }
 
-            if (typeAI != null && typeAi != null)
+    private static void AfterCreate(object? __result, BufferPolicy? __state)
+    {
+        if (__result != null) Native(__result).Policy = __state;
+    }
+
+    private static void BeforePlay(MediaPlayerKitPlayer __instance)
+    {
+        try
+        {
+            if (F_NativeWrapper?.GetValue(__instance) is { } wrapper)
             {
-                _optMinBuf = AccessTools.Field(typeAI, "VJ");
-                _optResumeBuf = AccessTools.Field(typeAI, "Vj");
-                _optMaxBuf = AccessTools.Field(typeAI, "VK");
-                _mNativeGetTime = AccessTools.Method(typeAi, "P", Type.EmptyTypes);
+                var owner = State(__instance);
+                owner.Player = __instance;
+                Native(wrapper).Owner = owner;
+            }
+        }
+        catch (Exception ex) { ModLog.Error("Playback binding failed", ex); }
+    }
 
-                // 1. Patch a.ai.A(a.aI options) -> adjust min / resume / max buffer seconds
-                var createMethod = AccessTools.Method(typeAi, "A", new[] { typeAI });
-                if (createMethod != null && _optMinBuf != null && _optResumeBuf != null && _optMaxBuf != null)
+    private static void PrefixLoadMediaEx(object __instance, string __0, string? __1, ref bool __3, out Session? __state)
+    {
+        __state = null;
+        try
+        {
+            var owner = Native(__instance).Owner;
+            var item = owner?.Player?.CurPlaybackItem;
+            var source = PreparationPatches.Lookup(item);
+            var timing = source?.Timing;
+            var decision = StreamPolicy.Decide(ModConfig.Current.Pool, __3, __0, __1,
+                PreparationPatches.CanDetectRetry && source?.Original == true && timing?.AddressMs >= 0,
+                timing?.Fallback == true);
+            if (owner != null && item != null)
+            {
+                var now = Environment.TickCount64;
+                bool first = timing != null && Interlocked.Exchange(ref timing.Loaded, 1) == 0;
+                var previous = owner.Active;
+                if (previous != null) Finish(previous);
+                if (previous?.Item != item) owner.LastGoodPosition = TimeSpan.Zero;
+                var session = new Session(item, now, first ? timing!.Start : now)
                 {
-                    harmony.Patch(createMethod, prefix: new HarmonyMethod(typeof(PlaybackCachePatches), nameof(PrefixCreateNativePlayer)));
-                    bufferPolicyOk = true;
-                }
-
-                // 2. Patch a.ai.A(string url, string ua, string headers, bool useStreamPool) -> Baidu stream_pool & TEMP refresh
-                var loadExMethod = AccessTools.Method(typeAi, "A", new[] { typeof(string), typeof(string), typeof(string), typeof(bool) });
-                if (loadExMethod != null)
-                {
-                    harmony.Patch(loadExMethod, prefix: new HarmonyMethod(typeof(PlaybackCachePatches), nameof(PrefixLoadMediaEx)));
-                    streamPoolOk = true;
-                }
+                    Pool = decision, Id = timing?.Id ?? 0, Preparation = first ? timing : null,
+                    InitialSample = Sample(owner.Player!)
+                };
+                owner.Active = __state = session;
+                if (timing != null) timing.SmartPoolUsed = decision == PoolDecision.Smart;
             }
-
-            // 3. Patch MediaPlayerKitPlayer ctor, Play(), Position setter, and c() (HUD stats text)
-            var playerCtor = AccessTools.Constructor(typeof(MediaPlayerKitPlayer), Type.EmptyTypes);
-            if (playerCtor != null)
-            {
-                harmony.Patch(playerCtor, postfix: new HarmonyMethod(typeof(PlaybackCachePatches), nameof(PostfixPlayerCtor)));
-            }
-
-            var playMethod = AccessTools.Method(typeof(MediaPlayerKitPlayer), nameof(MediaPlayerKitPlayer.Play));
-            if (playMethod != null)
-            {
-                harmony.Patch(playMethod, postfix: new HarmonyMethod(typeof(PlaybackCachePatches), nameof(PostfixPlayerPlay)));
-            }
-
-            var posSetter = AccessTools.PropertySetter(typeof(MediaPlayerKitPlayer), nameof(MediaPlayerKitPlayer.Position));
-            if (posSetter != null)
-            {
-                harmony.Patch(posSetter, prefix: new HarmonyMethod(typeof(PlaybackCachePatches), nameof(PrefixSetPlayerPosition)));
-            }
-
-            var statsMethod = AccessTools.Method(typeof(MediaPlayerKitPlayer), "c", Type.EmptyTypes);
-            if (statsMethod != null)
-            {
-                harmony.Patch(statsMethod, postfix: new HarmonyMethod(typeof(PlaybackCachePatches), nameof(PostfixPlayerStatsText)));
-                statsHudOk = true;
-            }
-
-            // 4. Patch SeekBarTimerManager.ScheduleSeek -> eliminate 60ms debounce on single click/arrow seek
-            var scheduleSeek = AccessTools.Method(typeof(SeekBarTimerManager), nameof(SeekBarTimerManager.ScheduleSeek));
-            if (scheduleSeek != null)
-            {
-                harmony.Patch(scheduleSeek, prefix: new HarmonyMethod(typeof(PlaybackCachePatches), nameof(PrefixScheduleSeek)));
-            }
-
-            // 4b. Patch SeekBarMediaManager.OnSeekBarPointerEvent -> track live drag state cleanly without obfuscated fields
-            var ptrEvent = AccessTools.Method(typeof(SeekBarMediaManager), nameof(SeekBarMediaManager.OnSeekBarPointerEvent));
-            if (ptrEvent != null)
-            {
-                harmony.Patch(ptrEvent, prefix: new HarmonyMethod(typeof(PlaybackCachePatches), nameof(PrefixOnSeekBarPointerEvent)));
-            }
-
-            // 5. Patch PlayerElement ctor -> add F9 & Ctrl+Shift+D HUD hotkeys + optional auto-show
-            var peCtor = AccessTools.Constructor(typeof(PlayerElement), Type.EmptyTypes);
-            if (peCtor != null && F_HudBorder != null)
-            {
-                harmony.Patch(peCtor, postfix: new HarmonyMethod(typeof(PlaybackCachePatches), nameof(PostfixPlayerElementCtor)));
-                hotkeysOk = true;
-            }
-
-            // 6. Patch SeekBar ctor -> overlay timeline-anchored subtle gray buffered track
-            var sbCtor = AccessTools.Constructor(typeof(SeekBar), Type.EmptyTypes);
-            if (sbCtor != null && F_SeekSlider != null)
-            {
-                harmony.Patch(sbCtor, postfix: new HarmonyMethod(typeof(PlaybackCachePatches), nameof(PostfixSeekBarCtor)));
-                seekBarOk = true;
-            }
+            if (decision is PoolDecision.Forced or PoolDecision.Smart) __3 = true;
         }
-        catch (Exception ex)
-        {
-            ModLog.Error("PlaybackCachePatches.Install failed", ex);
-        }
-
-        PatchHealthTracker.Record("playback_buffer", "播放预缓冲策略", bufferPolicyOk);
-        PatchHealthTracker.Record("baidu_streampool", "网盘流池开关", streamPoolOk);
-        PatchHealthTracker.Record("stats_hud", "监控浮层与快捷键", statsHudOk && hotkeysOk);
-        PatchHealthTracker.Record("seekbar_buffer", "进度条预缓冲条", seekBarOk);
+        catch (Exception ex) { ModLog.Warn($"Stream policy skipped ({ex.GetType().Name})"); }
     }
 
-    private static void ResetTrackedCacheRange()
+    private static void AfterLoad(Session? __state)
     {
-        lock (CacheTrackLock)
-        {
-            _trackedDurationSec = 0;
-            _cachedStartSec = -1;
-            _cachedEndSec = -1;
-            _lastNativePosSec = -1;
-            _pendingSeekTargetSec = -1;
-            _lastSeekEventTickMs = 0;
-            _seekLandedInCache = false;
-        }
+        if (__state == null) return;
+        lock (__state) __state.Metrics.Loaded(Environment.TickCount64);
     }
 
-    private static void PrefixCreateNativePlayer(object? __0)
+    private static void PrefixSetPlayerPosition(MediaPlayerKitPlayer __instance, TimeSpan __0)
     {
         try
         {
-            ModConfig.ApplyTempRedirect();
-            if (__0 == null) return;
-
-            var cfg = ModConfig.Current;
-            cfg.Sanitize();
-
-            // In FastSeekMode, ensure post-seek min_buffer_sec is at most 1s so playerkit finishes
-            // refilling its demux packet queue from ffcache in half the time.
-            int effectiveMin = cfg.FastSeekMode ? Math.Min(cfg.MinBufferSeconds, 1) : cfg.MinBufferSeconds;
-            int effectiveResume = Math.Max(effectiveMin, cfg.ResumeBufferSeconds);
-
-            _optMinBuf?.SetValue(__0, effectiveMin);
-            _optResumeBuf?.SetValue(__0, effectiveResume);
-            _optMaxBuf?.SetValue(__0, cfg.MaxBufferSeconds);
-
-            ModLog.Info($"Applied buffer policy to playerkit: min={effectiveMin}s, resume={effectiveResume}s, max={cfg.MaxBufferSeconds}s (fastSeek={cfg.FastSeekMode})");
-        }
-        catch (Exception ex)
-        {
-            ModLog.Error("PrefixCreateNativePlayer failed", ex);
-        }
-    }
-
-    private static void PrefixLoadMediaEx(string __0, string? __1, string? __2, ref bool __3)
-    {
-        try
-        {
-            ModConfig.ApplyTempRedirect();
-            ResetTrackedCacheRange();
-
-            string url = __0 ?? string.Empty;
-            _lastStreamPoolForcedByMod = false;
-            _lastLoadedUrlHost = Uri.TryCreate(url, UriKind.Absolute, out var parsed) ? parsed.Host : string.Empty;
-
-            bool isHttp = url.StartsWith("http://", StringComparison.OrdinalIgnoreCase)
-                       || url.StartsWith("https://", StringComparison.OrdinalIgnoreCase);
-
-            string pathOnly = url.Split('?', '#')[0];
-            bool isPlaylist = pathOnly.EndsWith(".m3u8", StringComparison.OrdinalIgnoreCase)
-                           || pathOnly.EndsWith(".mpd", StringComparison.OrdinalIgnoreCase);
-
-            bool isBaidu = (!string.IsNullOrEmpty(__1) && __1.Contains("pan.baidu.com", StringComparison.OrdinalIgnoreCase))
-                        || url.Contains("baidupcs.com", StringComparison.OrdinalIgnoreCase)
-                        || url.Contains("baidu.com", StringComparison.OrdinalIgnoreCase);
-
-            if (ModConfig.Current.EnableBaiduStreamPool && !__3 && isHttp && !isPlaylist && isBaidu)
+            var session = State(__instance).Active;
+            if (session == null || session.Item != __instance.CurPlaybackItem) return;
+            var duration = __instance.NaturalDuration.TotalSeconds;
+            var target = Math.Clamp(__0.TotalSeconds, 0, duration > 0 ? duration : double.MaxValue);
+            long hits = __instance.KernelCacheHitCount;
+            lock (session)
             {
-                __3 = true;
-                _lastStreamPoolForcedByMod = true;
-                ModLog.Info($"Enabled UseHttpStreamPool for Baidu stream (host={_lastLoadedUrlHost})");
-            }
-
-            _lastStreamPoolEnabled = __3;
-            ModLog.Info($"pk_player_load_ex host={_lastLoadedUrlHost} isHttp={isHttp} isPlaylist={isPlaylist} isBaidu={isBaidu} streamPool={__3} tempDir={Environment.GetEnvironmentVariable("TEMP")}");
-        }
-        catch (Exception ex)
-        {
-            ModLog.Error("PrefixLoadMediaEx failed", ex);
-        }
-    }
-
-    private static void PrefixSetPlayerPosition(TimeSpan value)
-    {
-        try
-        {
-            double target = value.TotalSeconds;
-            long now = Environment.TickCount64;
-            lock (CacheTrackLock)
-            {
-                _pendingSeekTargetSec = target;
-                _lastSeekEventTickMs = now;
-                _seekLandedInCache = _cachedStartSec >= 0
-                                  && _cachedEndSec > _cachedStartSec
-                                  && target >= _cachedStartSec - 1.5
-                                  && target <= _cachedEndSec - 0.5;
+                var now = Environment.TickCount64;
+                session.Range.Seek(target, now, hits);
+                session.Metrics.Seek(now, target);
             }
         }
         catch { }
     }
 
-    private static void PrefixScheduleSeek(ref bool debounce)
+    private static void PrefixScheduleSeek(SeekBarTimerManager __instance, ref bool __1)
     {
-        try
-        {
-            if (!ModConfig.Current.FastSeekMode || !debounce) return;
-            long now = Environment.TickCount64;
-            long prev = Interlocked.Exchange(ref _lastScheduleSeekTickMs, now);
-            // For discrete click / single arrow / first wheel step (>150ms since previous call),
-            // fire pk_player_seek immediately without waiting 60ms. Continuous scrubbing keeps debounce.
-            if (now - prev >= 150)
-            {
-                debounce = false;
-            }
-        }
-        catch { }
+        if (!ModConfig.Current.FastSeekMode || !__1) return;
+        long now = Environment.TickCount64;
+        if (now - Interlocked.Exchange(ref Input(__instance).Last, now) >= 150) __1 = false;
     }
 
-    private static void PrefixOnSeekBarPointerEvent(bool pressed)
-    {
-        _isDraggingSeekBar = pressed;
-    }
+    private static void PrefixOnSeekBarPointerEvent(SeekBarMediaManager __instance, bool __0) => Input(__instance).Dragging = __0;
 
     private static void PostfixPlayerCtor(MediaPlayerKitPlayer __instance)
     {
-        _activePlayerRef = new WeakReference<MediaPlayerKitPlayer>(__instance);
-        ResetTrackedCacheRange();
+        try
+        {
+            var owner = State(__instance);
+            __instance.OnMediaPlaybackStateChanged += (_, _) => Observe(__instance, owner, "state");
+            __instance.OnMediaPositionChanged += (_, _) => Observe(__instance, owner, "position");
+            __instance.OnMediaEncounteredError += (_, _) => Observe(__instance, owner, "error");
+            __instance.OnMediaEnded += (_, _) => Observe(__instance, owner, "end");
+        }
+        catch (Exception ex) { ModLog.Warn($"Player events unavailable ({ex.GetType().Name})"); }
     }
 
-    private static void PostfixPlayerPlay(MediaPlayerKitPlayer __instance)
+    private static void Observe(MediaPlayerKitPlayer player, PlayerState owner, string kind)
     {
-        _activePlayerRef = new WeakReference<MediaPlayerKitPlayer>(__instance);
+        try
+        {
+            var s = owner.Active;
+            if (s == null || player.CurPlaybackItem != s.Item) return;
+            long now = Environment.TickCount64;
+            lock (s)
+            {
+                if (s.Closed) return;
+                var m = s.Metrics;
+                var previousSeek = m.LastSeekMs;
+                switch (kind)
+                {
+                    case "position":
+                        m.Position(now, player.Position.TotalSeconds);
+                        if (player.PlaybackState == MediaPlaybackState.Playing) owner.LastGoodPosition = player.Position;
+                        break;
+                    case "error":
+                        m.Fail(now);
+                        ModLog.Warn($"[Play {s.Id}] errorStage={m.ErrorStage} pool={s.Pool}");
+                        break;
+                    case "end": Finish(s); break;
+                    case "state":
+                        if (player.PlaybackState == MediaPlaybackState.Playing)
+                        {
+                            bool first = m.StartupMs < 0;
+                            m.Playing(now);
+                            if (first) ModLog.Info($"[Play {s.Id}] loadMs={m.LoadMs} playingMs={m.StartupMs} pool={s.Pool}");
+                        }
+                        else if (player.PlaybackState == MediaPlaybackState.Buffering) m.Buffering(now);
+                        else if (player.PlaybackState is MediaPlaybackState.Paused or MediaPlaybackState.None) m.Pause(now);
+                        break;
+                }
+                if (m.LastSeekMs >= 0 && previousSeek < 0) ModLog.Info($"[Play {s.Id}] seekMs={m.LastSeekMs}");
+            }
+        }
+        catch (Exception ex) { ModLog.Warn($"Player diagnostics skipped ({ex.GetType().Name})"); }
+    }
+
+    private static void Finish(Session s)
+    {
+        lock (s)
+        {
+            if (s.Closed) return;
+            s.Closed = true;
+            var m = s.Metrics;
+            m.Pause(Environment.TickCount64);
+            ModLog.Info($"[Play {s.Id}] stalls={m.Stalls} waitingMs={m.WaitingMs(Environment.TickCount64)} lastSeekMs={m.LastSeekMs}");
+        }
+    }
+
+    private static void CloseSession(MediaPlayerKitPlayer __instance)
+    {
+        var state = State(__instance);
+        if (state.Active is { } s) Finish(s);
+        state.Active = null;
+    }
+
+    private static void BeforeDowngrade(MediaPlayerKitPlayer __instance, out bool __state)
+    {
+        __state = F_Software?.GetValue(__instance) is false;
+    }
+
+    private static void AfterDowngrade(MediaPlayerKitPlayer __instance, bool __state)
+    {
+        if (!__state || F_Software?.GetValue(__instance) is not true) return;
+        State(__instance).SoftwareFallback = true;
+        ModLog.Warn("PlayerKit switched to software rendering");
+    }
+
+    private static void ReplayAfterDowngrade(PlayerElement element, KeyboardAcceleratorInvokedEventArgs args)
+    {
+        try
+        {
+            if (!_canReplay || F_ElementModel?.GetValue(element) is not PlayerElementViewModel model
+                || model.PlayerKitPlayer is not { } player || player.CurPlaybackItem is not { } item) return;
+            var state = State(player);
+            if (!state.SoftwareFallback || state.Replaying || state.Active?.Item != item
+                || F_Software?.GetValue(player) is not true || state.Active.Closed) return;
+            args.Handled = true;
+            state.Replaying = true;
+            try
+            {
+                var position = state.LastGoodPosition > TimeSpan.Zero ? state.LastGoodPosition : player.Position;
+                player.CurPlaybackItem = null;
+                item.StartPosition = position;
+                player.CurPlaybackItem = item;
+                player.Play();
+            }
+            finally { state.Replaying = false; }
+        }
+        catch (Exception ex) { ModLog.Warn($"Software replay failed ({ex.GetType().Name})"); }
+    }
+
+    private static string Millis(long ms) => ms < 0 ? "—" : $"{ms} ms";
+
+    private static (double Down, double Need, double Ahead) Sample(MediaPlayerKitPlayer player)
+    {
+        if (F_StatsLock?.GetValue(player) is not { } gate) return (-1, -1, -1);
+        lock (gate)
+        {
+            return (F_Down?.GetValue(player) is double down ? down : -1,
+                    F_Need?.GetValue(player) is double need ? need : -1,
+                    F_BufferedSec?.GetValue(player) is double ahead ? ahead : -1);
+        }
     }
 
     private static void PostfixPlayerStatsText(MediaPlayerKitPlayer __instance, ref string __result)
@@ -300,52 +380,56 @@ public static class PlaybackCachePatches
         try
         {
             if (string.IsNullOrEmpty(__result)) return;
-
-            var cfg = ModConfig.Current;
-            int effMin = cfg.FastSeekMode ? Math.Min(cfg.MinBufferSeconds, 1) : cfg.MinBufferSeconds;
-            string realPolicy = $"已缓存不足 {effMin} 秒会暂停等待，重新缓存满 {cfg.ResumeBufferSeconds} 秒后继续播放，最多提前缓存 {cfg.MaxBufferSeconds} 秒";
-            __result = PolicyRegex.Replace(__result, realPolicy);
-
-            bool cacheOn = __instance.KernelCacheEnabled;
-            long hitCount = __instance.KernelCacheHitCount;
-
-            string tempDir = Environment.GetEnvironmentVariable("TEMP") ?? string.Empty;
-            long ffcacheBytes = 0;
-            try
+            var state = State(__instance);
+            if (F_NativeWrapper?.GetValue(__instance) is { } native && Native(native).Policy is { } policy)
+                __result = PolicyRegex.Replace(__result,
+                    $"已缓存不足 {policy.Min} 秒会暂停等待，重新缓存满 {policy.Resume} 秒后继续播放，最多提前缓存 {policy.Max} 秒");
+            var s = state.Active;
+            if (s == null || s.Item != __instance.CurPlaybackItem) return;
+            var sample = Sample(__instance);
+            if (!s.HasFreshSample(sample)) sample = (-1, -1, -1);
+            var disk = DiskUsage.ReadCached(s.Temp);
+            var ratio = sample.Need > 0 && sample.Down >= 0 ? $"{sample.Down / sample.Need:F2}×" : "—";
+            string pool = s.Pool switch
             {
-                if (Directory.Exists(tempDir))
-                {
-                    foreach (var f in Directory.EnumerateFiles(tempDir, "ffcache*"))
-                    {
-                        try { ffcacheBytes += new FileInfo(f).Length; } catch { }
-                    }
-                }
+                PoolDecision.Native => "原生开启",
+                PoolDecision.Forced => "百度开启",
+                PoolDecision.Smart => "智能开启",
+                PoolDecision.Fallback => "已降级为单连接",
+                _ => "关闭"
+            };
+            string decoder = __instance.HwaccelEnabled ? "硬解" : "软解";
+            string cache = __instance.KernelCacheEnabled ? $"已开启，命中 {__instance.KernelCacheHitCount}" : "未开启";
+            var timing = s.Preparation;
+            lock (s)
+            {
+                var m = s.Metrics;
+                __result += $"\n--- BaoMiHua+ · {decoder} · 流池 {pool} ---"
+                    + $"\n下载/需求 {ratio}  |  建议策略 {BufferPolicy.Recommend(sample.Down, sample.Need, sample.Ahead)}"
+                    + $"\n片源准备 {Millis(timing?.ResolveMs ?? -1)}  |  地址 {Millis(timing?.AddressMs ?? -1)}  |  原画字幕 {Millis(timing?.OriginalSubtitleMs ?? -1)}"
+                    + $"\n加载调用 {Millis(m.LoadMs)}  |  起播 {Millis(m.StartupMs)}  |  跳转 {Millis(m.LastSeekMs)}"
+                    + $"\n卡顿 {m.Stalls} 次，共 {m.WaitingMs(Environment.TickCount64) / 1000d:F1} 秒  |  异常阶段 {m.ErrorStage ?? "无"}"
+                    + $"\n内核缓存 {cache}  |  极速快进 {(ModConfig.Current.FastSeekMode ? "开启" : "关闭")}"
+                    + $"\n{s.Temp}  ·  缓存 {CachePathPatches.FormatBytes(disk?.PlaybackBytes ?? -1)}  ·  剩余 {CachePathPatches.FormatBytes(disk?.FreeBytes ?? -1)}{disk?.Warning}"
+                    + (state.SoftwareFallback ? "\n渲染已降级 · Ctrl+Shift+F 兼容模式重播" : "");
             }
-            catch { }
-
-            string poolStatus = _lastStreamPoolEnabled
-                ? (_lastStreamPoolForcedByMod ? "开启（BaoMiHua+ 百度流池）" : "开启（原生）")
-                : "关闭";
-
-            string dirTag = string.IsNullOrEmpty(cfg.CacheDirectory) ? $"默认 C 盘 ({tempDir})" : tempDir;
-            long freeBytes = CachePathPatches.GetFreeSpaceBytes(tempDir);
-
-            __result += $"\n--- BaoMiHua+ ---"
-                      + $"\n内核磁盘缓存: {(cacheOn ? "开启" : "未启用")} (命中: {hitCount} | ffcache: {CachePathPatches.FormatBytes(ffcacheBytes)})"
-                      + $"\n流池加速: {poolStatus}  |  极速快进: {(cfg.FastSeekMode ? "开启" : "关闭")}"
-                      + $"\n缓存目录: {dirTag} (剩余 {CachePathPatches.FormatBytes(freeBytes)})"
-                      + $"\n[F9 / Ctrl+Shift+D 切换面板]";
         }
-        catch (Exception ex)
-        {
-            ModLog.Error("PostfixPlayerStatsText failed", ex);
-        }
+        catch (Exception ex) { ModLog.Warn($"HUD unavailable ({ex.GetType().Name})"); }
     }
 
     private static void PostfixPlayerElementCtor(PlayerElement __instance)
     {
         try
         {
+            if (_canReplay)
+            {
+                var replay = new KeyboardAccelerator
+                {
+                    Key = VirtualKey.F, Modifiers = VirtualKeyModifiers.Control | VirtualKeyModifiers.Shift
+                };
+                replay.Invoked += (_, args) => ReplayAfterDowngrade(__instance, args);
+                __instance.KeyboardAccelerators.Add(replay);
+            }
             var f9 = new KeyboardAccelerator { Key = VirtualKey.F9 };
             f9.Invoked += (_, args) =>
             {
@@ -437,159 +521,32 @@ public static class PlaybackCachePatches
         return false;
     }
 
-    public static bool TryGetAnchoredCacheRange(bool isDragging, out double startSec, out double endSec, out double durSec)
+    private static bool TryGetAnchoredCacheRange(SeekBar bar, out double start, out double end, out double duration)
     {
-        startSec = endSec = durSec = 0;
-        if (_activePlayerRef == null || !_activePlayerRef.TryGetTarget(out var player)) return false;
-
+        start = end = duration = 0;
         try
         {
-            durSec = player.NaturalDuration.TotalSeconds;
-            if (durSec <= 0.1) return false;
-
-            double bufferedAheadSec = 0;
-            var lockObj = F_StatsLock?.GetValue(player);
-            if (lockObj != null)
+            if (bar.DataContext is not SeekBarViewModel vm ||
+                F_SeekManager?.GetValue(vm) is not SeekBarMediaManager manager ||
+                F_SeekPlayer?.GetValue(manager) is not MediaPlayerKitPlayer player ||
+                State(player).Active is not { } session || player.CurPlaybackItem != session.Item) return false;
+            duration = player.NaturalDuration.TotalSeconds;
+            if (duration <= 0 || session.Closed) return false;
+            var pos = TryGetNativePlayerTime(player, out var clock) ? clock : player.Position.TotalSeconds;
+            var sample = Sample(player);
+            if (!session.HasFreshSample(sample)) return false;
+            var ahead = sample.Ahead;
+            long hits = player.KernelCacheHitCount;
+            lock (session)
             {
-                lock (lockObj)
-                {
-                    bufferedAheadSec = F_BufferedSec?.GetValue(player) is double bk ? bk : 0;
-                }
-            }
-
-            // Prefer real native playback clock (pk_player_get_time) so optimistic Position.set never shifts our anchor!
-            double realPosSec = TryGetNativePlayerTime(player, out double nt) ? nt : player.Position.TotalSeconds;
-            long now = Environment.TickCount64;
-
-            lock (CacheTrackLock)
-            {
-                // Detect media change
-                if (Math.Abs(durSec - _trackedDurationSec) > 2.0)
-                {
-                    _trackedDurationSec = durSec;
-                    _cachedStartSec = -1;
-                    _cachedEndSec = -1;
-                    _pendingSeekTargetSec = -1;
-                    _seekLandedInCache = false;
-                }
-
-                // While user is dragging the SeekBar thumb, NEVER project or move the cached range!
-                if (isDragging)
-                {
-                    if (_cachedStartSec >= 0 && _cachedEndSec > _cachedStartSec)
-                    {
-                        startSec = _cachedStartSec;
-                        endSec = Math.Min(_cachedEndSec, durSec);
-                        return true;
-                    }
-                    return false;
-                }
-
-                // Check whether a recent seek is still settling (native BYk lags ~500-1200ms behind a seek!)
-                bool inSeekSettle = _lastSeekEventTickMs > 0 && (now - _lastSeekEventTickMs) < 1600;
-                if (inSeekSettle && _pendingSeekTargetSec >= 0)
-                {
-                    bool nativeArrived = Math.Abs(realPosSec - _pendingSeekTargetSec) <= 4.0;
-                    if (!nativeArrived)
-                    {
-                        // Still waiting for playerkit to finish seeking — freeze bar cleanly at anchored range!
-                        if (_cachedStartSec >= 0 && _cachedEndSec > _cachedStartSec)
-                        {
-                            startSec = _cachedStartSec;
-                            endSec = Math.Min(_cachedEndSec, durSec);
-                            return true;
-                        }
-                        return false;
-                    }
-
-                    // Native clock arrived near seek target!
-                    if (_seekLandedInCache && _cachedStartSec >= 0 && _cachedEndSec > _cachedStartSec)
-                    {
-                        // User sought INSIDE the already-cached ffcache window:
-                        // Do NOT let stale BYk project beyond _cachedEndSec, and do NOT shrink _cachedEndSec while
-                        // playerkit briefly refills its demux packet queue from disk cache!
-                        double candidateEnd = Math.Clamp(realPosSec + bufferedAheadSec, 0, durSec);
-                        // Only extend if the new sample is plausibly fresh (within 8s of prior end or after settle)
-                        if ((now - _lastSeekEventTickMs) > 1000 && candidateEnd > _cachedEndSec && candidateEnd <= _cachedEndSec + 12.0)
-                        {
-                            _cachedEndSec = candidateEnd;
-                        }
-                        startSec = _cachedStartSec;
-                        endSec = Math.Min(_cachedEndSec, durSec);
-                        return true;
-                    }
-                    else
-                    {
-                        // User sought OUTSIDE previous cached window -> wait until BYk resets cleanly
-                        // (if BYk is still suspiciously huge right after an out-of-cache seek, ignore stale spike)
-                        if ((now - _lastSeekEventTickMs) < 900 && bufferedAheadSec > 25.0)
-                        {
-                            startSec = realPosSec;
-                            endSec = realPosSec;
-                            return false;
-                        }
-                    }
-                }
-
-                if (bufferedAheadSec <= 0.05)
-                {
-                    if (_cachedStartSec >= 0 && _cachedEndSec > _cachedStartSec
-                        && realPosSec >= _cachedStartSec - 1.0 && realPosSec <= _cachedEndSec)
-                    {
-                        startSec = _cachedStartSec;
-                        endSec = Math.Min(_cachedEndSec, durSec);
-                        return true;
-                    }
-                    return false;
-                }
-
-                double liveEnd = Math.Clamp(realPosSec + bufferedAheadSec, 0, durSec);
-                bool jumpedFar = _lastNativePosSec >= 0 && Math.Abs(realPosSec - _lastNativePosSec) > 8.0;
-                _lastNativePosSec = realPosSec;
-
-                if (_cachedStartSec < 0)
-                {
-                    _cachedStartSec = realPosSec <= 3.0 ? 0.0 : realPosSec;
-                    _cachedEndSec = liveEnd;
-                }
-                else if (realPosSec >= _cachedStartSec - 2.0 && realPosSec <= _cachedEndSec + 2.0)
-                {
-                    // Inside existing cached span: anchor start and only grow/keep end cleanly
-                    double snappedPos = realPosSec <= 3.0 ? 0.0 : realPosSec;
-                    _cachedStartSec = Math.Min(_cachedStartSec, snappedPos);
-                    if (liveEnd > _cachedEndSec)
-                    {
-                        // Guard against single stale-BYk jump right after an internal seek
-                        if (!jumpedFar || (liveEnd - _cachedEndSec) <= 15.0)
-                        {
-                            _cachedEndSec = liveEnd;
-                        }
-                    }
-                    else if (!inSeekSettle && !jumpedFar && (liveEnd + 20.0 < _cachedEndSec) && realPosSec > _cachedStartSec + 5.0)
-                    {
-                        // Real buffer shrink (e.g. playerkit discarded old segment) -> update smoothly
-                        _cachedEndSec = liveEnd;
-                    }
-                }
-                else
-                {
-                    // Jumped outside previous cached span -> anchor cleanly to the new segment
-                    _cachedStartSec = Math.Max(0, realPosSec);
-                    _cachedEndSec = liveEnd;
-                }
-
-                startSec = _cachedStartSec;
-                endSec = Math.Min(_cachedEndSec, durSec);
-                return endSec > startSec + 0.05;
+                var range = session.Range.Sample(pos, ahead, duration, Environment.TickCount64, hits, Input(manager).Dragging);
+                if (range == null) return false;
+                (start, end) = range.Value;
+                return true;
             }
         }
-        catch
-        {
-            return false;
-        }
+        catch { return false; }
     }
-
-    private static bool IsSeekBarDragging(SeekBar seekBar) => _isDraggingSeekBar;
 
     private static void PostfixSeekBarCtor(SeekBar __instance)
     {
@@ -675,8 +632,7 @@ public static class PlaybackCachePatches
                 if (bufferBar == null) EnsureOverlay();
                 if (bufferBar == null || trackRef == null) return;
 
-                bool dragging = IsSeekBarDragging(__instance);
-                if (!TryGetAnchoredCacheRange(dragging, out double startSec, out double endSec, out double durSec)
+                if (!TryGetAnchoredCacheRange(__instance, out double startSec, out double endSec, out double durSec)
                     || durSec <= 0)
                 {
                     bufferBar.Visibility = Visibility.Collapsed;

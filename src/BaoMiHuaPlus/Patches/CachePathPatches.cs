@@ -128,35 +128,6 @@ public static class CachePathPatches
         }
     }
 
-    public static long GetDirectorySizeBytes(string? dir, string searchPattern = "*")
-    {
-        if (string.IsNullOrEmpty(dir) || !Directory.Exists(dir)) return 0;
-        long total = 0;
-        try
-        {
-            foreach (var f in Directory.EnumerateFiles(dir, searchPattern, SearchOption.AllDirectories))
-            {
-                try { total += new FileInfo(f).Length; } catch { }
-            }
-        }
-        catch { }
-        return total;
-    }
-
-    public static long GetFreeSpaceBytes(string path)
-    {
-        try
-        {
-            var root = Path.GetPathRoot(Path.GetFullPath(path));
-            if (string.IsNullOrEmpty(root)) return -1;
-            return new DriveInfo(root).AvailableFreeSpace;
-        }
-        catch
-        {
-            return -1;
-        }
-    }
-
     public static string FormatBytes(long bytes)
     {
         if (bytes < 0) return "未知";

@@ -52,12 +52,22 @@ public static class ModBootstrap
             ModLog.Info($"BaoMiHua loaded: {baoMiHuaAsm.FullName} @ {baoMiHuaAsm.Location}");
             HarmonyInstance = new Harmony("local.baomihua.plus");
 
-            CachePathPatches.Install(HarmonyInstance);
-            PlaybackCachePatches.Install(HarmonyInstance, baoMiHuaAsm);
-            PosterWallPatches.Install(HarmonyInstance);
-            ActorFilmographyPatches.Install(HarmonyInstance);
-            SettingsUiPatches.Install(HarmonyInstance);
-            UpdateBannerPatches.Install(HarmonyInstance);
+            void Install(string name, Action install)
+            {
+                try { install(); }
+                catch (Exception ex)
+                {
+                    PatchHealthTracker.Record(name, name, false, ex.GetType().Name);
+                    ModLog.Error($"Could not install {name}", ex);
+                }
+            }
+            Install("cache_path", () => CachePathPatches.Install(HarmonyInstance));
+            Install("playback", () => PlaybackCachePatches.Install(HarmonyInstance, baoMiHuaAsm));
+            Install("preparation", () => PreparationPatches.Install(HarmonyInstance));
+            Install("poster_wall", () => PosterWallPatches.Install(HarmonyInstance));
+            Install("actor_index", () => ActorFilmographyPatches.Install(HarmonyInstance));
+            Install("settings_ui", () => SettingsUiPatches.Install(HarmonyInstance));
+            Install("update_banner", () => UpdateBannerPatches.Install(HarmonyInstance));
 
             UpdateService.RecordStartupHealthState();
 
