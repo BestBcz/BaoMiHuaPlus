@@ -95,6 +95,40 @@ internal static partial class Program
             (_, _) => Task.FromResult<Series?>(new() { data = new() { seasons = [Season(2), split] } }), default);
         Check(!merged.Partial && merged.Analysis.MissingCount == 0,
             "alternate copies of a season can fill each other's internal gaps");
+
+        // A lazy detail may repeat a partial version with new file identifiers.
+        static Task<(LibraryAnalysis Analysis, bool Partial)> Refresh(Series.Seasons old, Series.Seasons fresh) =>
+            LibraryCatalog.InspectSeriesAsync(new Series.Data { tmdb_id = "1", seasons = [old] },
+                (id, _) => Task.FromResult<Series?>(new() { data = new() { tmdb_id = id, seasons = [fresh] } }), default);
+        var oldSeason = Season(4);
+        var oldVersion = oldSeason.versions[0];
+        oldVersion.id = "v";
+        oldVersion.episodes = [new() { index = 1, files = [new() { id = "old" }] }];
+        var freshSeason = Season(4);
+        freshSeason.versions[0].id = "v";
+        freshSeason.season_episodes = 0;
+        var refreshed = await Refresh(oldSeason, freshSeason);
+        Check(!refreshed.Partial && refreshed.Analysis is { FileCount: 2, VersionGroups: 0, MissingCount: 1 },
+            "full version replaces stale file IDs and restores gap evidence from the season total");
+        Check(oldVersion.episodes.Count == 1 && oldVersion.episodes[0].files[0].id == "old" &&
+            oldSeason.versions.Count == 1 && freshSeason.versions.Count == 1 && freshSeason.season_episodes == 0,
+            "merging never edits the host season, version or episode objects");
+        var independent = new Series.Versions { id = "V", matched_episode_count = 1,
+            episodes = [new() { index = 2, files = [new() { id = "alternate" }] }] };
+        oldSeason.versions = [oldVersion, independent];
+        var combined = await Refresh(oldSeason, freshSeason);
+        Check(!combined.Partial && combined.Analysis is { FileCount: 3, VersionGroups: 0, MissingCount: 0 },
+            "other complete versions survive an exact case-sensitive replacement and can fill the gap");
+        independent.matched_episode_count = 2;
+        var unmatched = await Refresh(oldSeason, freshSeason);
+        Check(unmatched.Partial && unmatched.Analysis.FileCount == 3,
+            "a different version that remains incomplete prevents a complete-scan claim");
+        oldSeason.versions = [oldVersion];
+        oldVersion.id = freshSeason.versions[0].id = "0";
+        var unknown = await Refresh(oldSeason, freshSeason);
+        Check(unknown.Partial && unknown.Analysis is { FileCount: 2, VersionGroups: 0, MissingCount: 0 },
+            "placeholder version IDs cannot prove separate copies or reliable gaps");
+
         bool cancelled = false;
         try
         {
