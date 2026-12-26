@@ -490,7 +490,7 @@ public static class SettingsUiPatches
             {
                 if (restartNow)
                 {
-                    var (okL, msgL) = UpdateService.LaunchDetachedUpdaterAndExit(relaunchAfterApply: true);
+                    var (okL, msgL) = await UpdateService.LaunchDetachedUpdaterAndExitAsync();
                     if (!okL) await UpdateUiHelper.ShowSimpleDialogAsync(page.XamlRoot, "启动更新失败", msgL);
                 }
                 return;
@@ -554,7 +554,7 @@ public static class SettingsUiPatches
                 updateStatusInfoBar.Severity = InfoBarSeverity.Success;
                 updateStatusInfoBar.Title = "正在重启并应用更新...";
                 updateStatusInfoBar.Message = "网易爆米花将自动关闭、替换文件并重新启动。";
-                var (okL, msgL) = UpdateService.LaunchDetachedUpdaterAndExit(relaunchAfterApply: true);
+                var (okL, msgL) = await UpdateService.LaunchDetachedUpdaterAndExitAsync();
                 if (!okL)
                 {
                     updateStatusInfoBar.Severity = InfoBarSeverity.Warning;
@@ -933,8 +933,8 @@ public static class SettingsUiPatches
             cfg.MergeBaiduSubtitleRequests, v => { cfg.MergeBaiduSubtitleRequests = v; cfg.Save(); }));
 
         body.Children.Add(MakeToggleRow(
-            "进度条显示已缓冲进度",
-            "根据内核缓冲时长和缓存命中情况估算浅灰区间，拖动时固定位置。",
+            "进度条显示多段缓存",
+            "浅灰线标出本次播放观测到的缓冲区间，跳转后保留历史片段。区间为估算值，实际缓存可能已被回收。",
             cfg.ShowBufferBarOnSeekBar,
             v => { cfg.ShowBufferBarOnSeekBar = v; cfg.Save(); }));
 

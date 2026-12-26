@@ -2,6 +2,7 @@
     [string]$ModRoot = '',
     [int]$WaitPid = 0,
     [string]$HostExe = '',
+    [string]$ReadyEvent = '',
     [switch]$Relaunch,
     [switch]$Quiet
 )
@@ -32,44 +33,37 @@ function Show-Alert([string]$Text, [string]$Title = 'BaoMiHua+ 更新程序', [s
 }
 
 function Wait-HostExit {
-    # 1. Wait for specific PID if supplied
     if ($WaitPid -gt 0) {
-        $deadline = (Get-Date).AddSeconds(12)
-        while ((Get-Date) -lt $deadline) {
-            $p = Get-Process -Id $WaitPid -ErrorAction SilentlyContinue
-            if (-not $p) { break }
-            Start-Sleep -Milliseconds 250
-        }
-        $still = Get-Process -Id $WaitPid -ErrorAction SilentlyContinue
-        if ($still) {
-            Write-UpdateLog "PID $WaitPid still alive after 12s; terminating cleanly..."
-            try { Stop-Process -Id $WaitPid -Force -ErrorAction SilentlyContinue } catch {}
-            Start-Sleep -Milliseconds 600
+        $hostProcess = Get-Process -Id $WaitPid -ErrorAction SilentlyContinue
+        if ($hostProcess -and -not $hostProcess.WaitForExit(20000)) {
+            throw "PID $WaitPid did not exit. Update remains staged."
         }
     }
-
-    # 2. Check if any BaoMiHua process still holds BaoMiHuaPlus.dll locked
     $dllPath = Join-Path $ModRoot 'dist\BaoMiHuaPlus.dll'
     if (Test-Path -LiteralPath $dllPath) {
         $deadline = (Get-Date).AddSeconds(6)
-        while ((Get-Date) -lt $deadline) {
+        do {
             try {
-                $fs = [System.IO.File]::Open($dllPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
-                $fs.Close()
-                $fs.Dispose()
+                $file = [IO.File]::Open($dllPath, 'Open', 'ReadWrite', 'None')
+                $file.Dispose()
                 return
-            } catch {
-                $procs = @(Get-Process -Name 'BaoMiHua' -ErrorAction SilentlyContinue)
-                if ($procs.Count -eq 0) { Start-Sleep -Milliseconds 250; continue }
-                if ($WaitPid -gt 0) {
-                    foreach ($pr in $procs) {
-                        try { Stop-Process -Id $pr.Id -Force -ErrorAction SilentlyContinue } catch {}
-                    }
-                }
-                Start-Sleep -Milliseconds 300
+            } catch [IO.IOException] {
+                Start-Sleep -Milliseconds 250
             }
-        }
+        } while ((Get-Date) -lt $deadline)
+        throw 'Plugin DLL still in use. Update remains staged.'
     }
+}
+
+function Start-UpdatedClient {
+    $launcher = Join-Path $ModRoot 'LaunchBaoMiHua.ps1'
+    if (-not (Test-Path -LiteralPath $launcher -PathType Leaf)) { throw 'LaunchBaoMiHua.ps1 missing' }
+    $options = @{}
+    if ($HostExe) { $options.ExePath = $HostExe }
+    if ((Get-Command -Name $launcher).Parameters.ContainsKey('AfterUpdate')) { $options.AfterUpdate = $true }
+    Write-UpdateLog 'Relaunching via PowerShell launcher...'
+    & $launcher @options
+    if ($LASTEXITCODE -ne 0) { throw "Launcher exited with code $LASTEXITCODE" }
 }
 
 Write-UpdateLog "=== ApplyUpdate started (ModRoot=$ModRoot, WaitPid=$WaitPid, Relaunch=$Relaunch) ==="
@@ -99,7 +93,20 @@ if (-not (Test-Path -LiteralPath $stagedDll -PathType Leaf)) {
     exit 3
 }
 
-Wait-HostExit
+try {
+    if ($Relaunch -and -not (Test-Path -LiteralPath (Join-Path $payloadDir 'LaunchBaoMiHua.ps1') -PathType Leaf)) {
+        throw 'Staged launcher missing'
+    }
+    if ($ReadyEvent) {
+        $ready = [Threading.EventWaitHandle]::OpenExisting($ReadyEvent)
+        try { [void]$ready.Set() } finally { $ready.Dispose() }
+        Write-UpdateLog "Updater ready. Waiting for PID $WaitPid."
+    }
+    Wait-HostExit
+} catch {
+    Write-UpdateLog "Update deferred: $($_.Exception.Message)"
+    exit 4
+}
 
 # Files & directories that MUST be preserved (user data & runtime state)
 $preserveSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -190,23 +197,6 @@ try {
     try { Remove-Item -LiteralPath $PendingPath -Force -ErrorAction SilentlyContinue } catch {}
     try { Remove-Item -LiteralPath $payloadDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
 
-    # Phase 5: Relaunch BaoMiHua with updated plugin
-    if ($Relaunch) {
-        $vbs = Join-Path $ModRoot 'LaunchBaoMiHua.vbs'
-        $psLauncher = Join-Path $ModRoot 'LaunchBaoMiHua.ps1'
-        Write-UpdateLog "Relaunching BaoMiHua..."
-        if (Test-Path -LiteralPath $vbs -PathType Leaf) {
-            $argStr = "//nologo `"$vbs`""
-            if (-not [string]::IsNullOrWhiteSpace($HostExe) -and (Test-Path -LiteralPath $HostExe -PathType Leaf)) {
-                $argStr += " `"$HostExe`""
-            }
-            Start-Process -FilePath 'wscript.exe' -ArgumentList $argStr -WorkingDirectory $ModRoot | Out-Null
-        } elseif (Test-Path -LiteralPath $psLauncher -PathType Leaf) {
-            Start-Process -FilePath 'powershell.exe' -ArgumentList "-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File `"$psLauncher`"" -WorkingDirectory $ModRoot | Out-Null
-        }
-    }
-
-    exit 0
 }
 catch {
     $errMsg = $_.Exception.Message
@@ -229,10 +219,25 @@ catch {
     Show-Alert "应用 BaoMiHua+ v$($pending.TargetVersion) 更新失败，已自动回滚到旧版本。`n`n原因：$errMsg`n详情日志：$LogPath" 'BaoMiHua+ 更新失败（已回滚）' 'Error'
 
     if ($Relaunch) {
-        $vbs = Join-Path $ModRoot 'LaunchBaoMiHua.vbs'
-        if (Test-Path -LiteralPath $vbs -PathType Leaf) {
-            Start-Process -FilePath 'wscript.exe' -ArgumentList "//nologo `"$vbs`"" -WorkingDirectory $ModRoot | Out-Null
-        }
+        try {
+            if (Test-Path -LiteralPath $PendingPath) {
+                Move-Item -LiteralPath $PendingPath -Destination (Join-Path $backupDir 'failed_update.json')
+            }
+            Start-UpdatedClient
+        } catch { Write-UpdateLog "Rollback relaunch failed: $($_.Exception.Message)" }
     }
     exit 10
 }
+
+# A launcher error does not invalidate a successfully installed package.
+if ($Relaunch) {
+    try {
+        Start-UpdatedClient
+        Write-UpdateLog 'Relaunch completed.'
+    } catch {
+        Write-UpdateLog "Relaunch failed: $($_.Exception.Message)"
+        Show-Alert "插件已更新，但启动客户端失败。请运行 LaunchBaoMiHua.vbs。`n详情日志：$LogPath" 'BaoMiHua+ 启动失败' 'Warning'
+        exit 11
+    }
+}
+exit 0

@@ -1,6 +1,7 @@
 ﻿param(
     [string]$ExePath = '',
     [switch]$ForceRestart,
+    [switch]$AfterUpdate,
     [switch]$Silent,
     [switch]$ResolveOnly,
     [switch]$CheckUpdate,
@@ -456,7 +457,7 @@ if ($CheckUpdate) {
 }
 
 # 0. Apply any pre-downloaded staged update BEFORE BaoMiHua.exe locks the DLLs (0ms when none)
-if (-not $ResolveOnly) {
+if (-not $ResolveOnly -and -not $AfterUpdate) {
     Invoke-PendingUpdateIfPresent
 }
 
@@ -489,7 +490,7 @@ if ($ResolveOnly) {
 
 # Safety fallback: if last run broke critical UI patches (e.g. after BaoMiHua major upgrade), offer update check before launch
 $curPluginVer = Get-LocalPluginVersion $pluginDll
-if (-not $Silent -and (Test-LastRunHadCriticalPatchBreak $curPluginVer)) {
+if (-not $AfterUpdate -and -not $Silent -and (Test-LastRunHadCriticalPatchBreak $curPluginVer)) {
     $ansFix = [System.Windows.Forms.MessageBox]::Show(
         "检测到上次运行时部分界面补丁加载失败（可能是网易爆米花刚刚更新了大版本）。`n`n是否先检查 BaoMiHua+ 插件更新？选择「否」将直接启动爆米花。",
         'BaoMiHua+ 兼容性提醒',
@@ -505,6 +506,7 @@ if (-not $Silent -and (Test-LastRunHadCriticalPatchBreak $curPluginVer)) {
 # Check if BaoMiHua is already running
 $running = @(Get-Process -Name 'BaoMiHua' -ErrorAction SilentlyContinue)
 if ($running.Count -gt 0) {
+    if ($AfterUpdate) { throw "Another BaoMiHua process is already running." }
     $hasMod = $false
     foreach ($p in $running) {
         if (Test-ModLoadedInProcess $p) { $hasMod = $true; break }
@@ -550,4 +552,11 @@ if ($argList.Count -gt 0) {
     $psi.Arguments = ($argList -join ' ')
 }
 
-[void][System.Diagnostics.Process]::Start($psi)
+$started = [System.Diagnostics.Process]::Start($psi)
+if ($AfterUpdate) {
+    if (-not $started) { throw 'Client process was not created.' }
+    if ($started.WaitForExit(1500)) { throw "Client exited immediately ($($started.ExitCode))." }
+    $entry = "[{0}] Restarted BaoMiHua PID={1}" -f (Get-Date -Format 'yyyy-MM-dd HH:mm:ss'), $started.Id
+    try { Add-Content -LiteralPath (Join-Path $ScriptDir 'BaoMiHuaPlus_update.log') -Value $entry -Encoding UTF8 } catch {}
+    exit 0
+}

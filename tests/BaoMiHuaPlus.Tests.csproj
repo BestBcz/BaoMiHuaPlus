@@ -13,6 +13,7 @@
     <Reference Include="BaoMiHua" HintPath="$(BaoMiHuaDir)\BaoMiHua.dll" Private="false" />
     <Reference Include="BaoMiHua.Core" HintPath="$(BaoMiHuaDir)\BaoMiHua.Core.dll" Private="false" />
     <Reference Include="Microsoft.WinUI" HintPath="$(BaoMiHuaDir)\Microsoft.WinUI.dll" Private="false" />
+    <None Include="..\ApplyUpdate.ps1" Link="ApplyUpdate.ps1" CopyToOutputDirectory="PreserveNewest" />
     <AssemblyMetadata Include="HostPath" Value="$(BaoMiHuaDir)" />
   </ItemGroup>
 </Project>

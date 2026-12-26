@@ -546,8 +546,41 @@ public static class UpdateService
         }
     }
 
-    public static (bool Ok, string Message) LaunchDetachedUpdaterAndExit(bool relaunchAfterApply = true)
+    private static int _updaterStarting;
+
+    internal static async Task StartRunnerAsync(string modRoot, string runner, int pid, string hostExe, bool relaunch)
     {
+        // Pass Unicode arguments directly. WScript decodes BOM-less VBS as the system ANSI code page.
+        string psExe = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
+        string eventName = $@"Local\BaoMiHuaPlus_Update_{Guid.NewGuid():N}";
+        using var ready = new EventWaitHandle(false, EventResetMode.ManualReset, eventName);
+        var psi = new ProcessStartInfo(psExe)
+        {
+            WorkingDirectory = modRoot,
+            UseShellExecute = false,
+            CreateNoWindow = true,
+            WindowStyle = ProcessWindowStyle.Hidden
+        };
+        psi.Environment.Remove("DOTNET_STARTUP_HOOKS");
+        foreach (var arg in new[] { "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass",
+            "-WindowStyle", "Hidden", "-File", runner, "-ModRoot", modRoot,
+            "-WaitPid", pid.ToString(), "-HostExe", hostExe, "-ReadyEvent", eventName })
+            psi.ArgumentList.Add(arg);
+        if (relaunch) psi.ArgumentList.Add("-Relaunch");
+        using var child = Process.Start(psi) ?? throw new InvalidOperationException("无法启动后台更新程序。");
+        var timeout = Stopwatch.StartNew();
+        while (!ready.WaitOne(0))
+        {
+            if (child.HasExited) throw new InvalidOperationException($"更新程序提前退出（{child.ExitCode}），请查看更新日志。");
+            if (timeout.ElapsedMilliseconds > 15000) throw new TimeoutException("更新程序未就绪，已保留暂存更新。");
+            await Task.Delay(80).ConfigureAwait(false);
+        }
+    }
+
+    public static async Task<(bool Ok, string Message)> LaunchDetachedUpdaterAndExitAsync(bool relaunchAfterApply = true)
+    {
+        if (Interlocked.Exchange(ref _updaterStarting, 1) != 0) return (true, "更新程序正在启动。");
+        bool exiting = false;
         try
         {
             var pending = GetPendingUpdate();
@@ -570,39 +603,11 @@ public static class UpdateService
             string runnerPs1 = Path.Combine(StagingDir, "run_apply.ps1");
             File.Copy(sourceApply, runnerPs1, overwrite: true);
 
-            string psExe = Path.Combine(
-                Environment.GetFolderPath(Environment.SpecialFolder.System),
-                "WindowsPowerShell", "v1.0", "powershell.exe");
-            if (!File.Exists(psExe)) psExe = "powershell.exe";
-
             int pid = Environment.ProcessId;
-            string hostExe = Environment.ProcessPath ?? string.Empty;
-            string relaunchArg = relaunchAfterApply ? " -Relaunch" : "";
-
-            // Use a tiny temporary .vbs wrapper via wscript.exe (0 = hidden window) so the updater
-            // escapes cleanly with zero flashing console window.
-            string runnerVbs = Path.Combine(StagingDir, "run_apply.vbs");
-            string psArgs = $"-NoProfile -ExecutionPolicy Bypass -WindowStyle Hidden -File \"{runnerPs1}\" -ModRoot \"{ModConfig.ModRootDir}\" -WaitPid {pid} -HostExe \"{hostExe}\"{relaunchArg}";
-            string vbsContent =
-                "Set sh = CreateObject(\"WScript.Shell\")\r\n" +
-                $"sh.Run \"{EscapeVbs(psExe)} {EscapeVbs(psArgs)}\", 0, False\r\n";
-            File.WriteAllText(runnerVbs, vbsContent, new UTF8Encoding(encoderShouldEmitUTF8Identifier: false));
-
-            var psi = new ProcessStartInfo
-            {
-                FileName = "wscript.exe",
-                Arguments = $"\"{runnerVbs}\"",
-                WorkingDirectory = Path.GetTempPath(),
-                UseShellExecute = true,
-                WindowStyle = ProcessWindowStyle.Hidden
-            };
-            var started = Process.Start(psi);
-            if (started == null)
-            {
-                return (false, "无法启动后台更新程序。");
-            }
-
-            ModLog.Info($"UpdateService: spawned detached updater for v{pending.TargetVersion} (waitPid={pid}), exiting BaoMiHua...");
+            await StartRunnerAsync(ModConfig.ModRootDir, runnerPs1, pid, Environment.ProcessPath ?? "", relaunchAfterApply)
+                .ConfigureAwait(false);
+            exiting = true;
+            ModLog.Info($"UpdateService: confirmed updater ready for v{pending.TargetVersion} (waitPid={pid}), exiting BaoMiHua...");
 
             // Cleanly uninstall tray icon and exit BaoMiHua so DLL locks are immediately released
             _ = Task.Run(async () =>
@@ -628,6 +633,10 @@ public static class UpdateService
         {
             ModLog.Error("UpdateService.LaunchDetachedUpdaterAndExit failed", ex);
             return (false, $"启动更新程序失败：{ex.Message}");
+        }
+        finally
+        {
+            if (!exiting) Interlocked.Exchange(ref _updaterStarting, 0);
         }
     }
 
@@ -1239,8 +1248,6 @@ public static class UpdateService
         return $"{bytes / (1024.0 * 1024.0):F2} MB";
     }
 
-    private static string EscapeVbs(string s) => s.Replace("\"", "\"\"");
-
     private static void TryDeleteFile(string path)
     {
         try { if (File.Exists(path)) File.Delete(path); } catch { }
@@ -1282,7 +1289,8 @@ public static class UpdateService
                 var (ok, msg, _) = DownloadAndStageUpdateAsync(snap.Latest).GetAwaiter().GetResult();
                 if (ok)
                 {
-                    LaunchDetachedUpdaterAndExit(relaunchAfterApply: true);
+                    var result = LaunchDetachedUpdaterAndExitAsync().GetAwaiter().GetResult();
+                    if (!result.Ok) MessageBoxW(IntPtr.Zero, result.Message, "BaoMiHua+ 更新失败", 0x00000010);
                 }
                 else
                 {

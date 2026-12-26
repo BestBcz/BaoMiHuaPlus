@@ -39,7 +39,12 @@ public static class PlaybackCachePatches
     {
         internal readonly PlaybackItem Item = item;
         internal readonly PlaybackMetrics Metrics = new(now, startAt);
-        internal readonly BufferRange Range = new();
+        internal readonly BufferTimeline Timeline = new();
+        internal long NextStatsLog, NextPositionSample;
+        internal readonly long LoadAt = now;
+        internal string SeekKind = "unknown";
+        internal long SeekHits;
+        internal volatile bool Dragging;
         internal readonly string Temp = Environment.GetEnvironmentVariable("TEMP") ?? "";
         internal PoolDecision Pool;
         internal long Id;
@@ -238,7 +243,10 @@ public static class PlaybackCachePatches
             lock (session)
             {
                 var now = Environment.TickCount64;
-                session.Range.Seek(target, now, hits);
+                session.SeekKind = session.Metrics.StartupMs < 0 ? "startup" :
+                    session.Timeline.Contains(target) ? "observed" : "outside";
+                session.SeekHits = hits;
+                session.Timeline.Seek(target, now, hits);
                 session.Metrics.Seek(now, target);
             }
         }
@@ -252,7 +260,12 @@ public static class PlaybackCachePatches
         if (now - Interlocked.Exchange(ref Input(__instance).Last, now) >= 150) __1 = false;
     }
 
-    private static void PrefixOnSeekBarPointerEvent(SeekBarMediaManager __instance, bool __0) => Input(__instance).Dragging = __0;
+    private static void PrefixOnSeekBarPointerEvent(SeekBarMediaManager __instance, bool __0)
+    {
+        Input(__instance).Dragging = __0;
+        if (F_SeekPlayer?.GetValue(__instance) is MediaPlayerKitPlayer player && State(player).Active is { } session)
+            session.Dragging = __0;
+    }
 
     private static void PostfixPlayerCtor(MediaPlayerKitPlayer __instance)
     {
@@ -274,11 +287,18 @@ public static class PlaybackCachePatches
             var s = owner.Active;
             if (s == null || player.CurPlaybackItem != s.Item) return;
             long now = Environment.TickCount64;
+            if (kind == "position" && player.PlaybackState == MediaPlaybackState.Playing
+                && now >= Interlocked.Read(ref s.NextPositionSample))
+            {
+                Interlocked.Exchange(ref s.NextPositionSample, now + 500);
+                // Continue recording when the control bar is hidden or its template has been unloaded.
+                RecordBuffer(s, player, player.Position.TotalSeconds, player.NaturalDuration.TotalSeconds, now, s.Dragging);
+            }
             lock (s)
             {
                 if (s.Closed) return;
                 var m = s.Metrics;
-                var previousSeek = m.LastSeekMs;
+                var previousSeeks = m.CompletedSeeks;
                 switch (kind)
                 {
                     case "position":
@@ -295,13 +315,18 @@ public static class PlaybackCachePatches
                         {
                             bool first = m.StartupMs < 0;
                             m.Playing(now);
-                            if (first) ModLog.Info($"[Play {s.Id}] loadMs={m.LoadMs} playingMs={m.StartupMs} pool={s.Pool}");
+                            if (first)
+                            {
+                                s.NextStatsLog = 0;
+                                ModLog.Info($"[Play {s.Id}] beforeLoadMs={m.BeforeLoadMs} loadCallMs={m.LoadMs} loadToPlayingMs={m.LoadToPlayingMs} playingMs={m.StartupMs} pool={s.Pool}");
+                            }
                         }
                         else if (player.PlaybackState == MediaPlaybackState.Buffering) m.Buffering(now);
                         else if (player.PlaybackState is MediaPlaybackState.Paused or MediaPlaybackState.None) m.Pause(now);
                         break;
                 }
-                if (m.LastSeekMs >= 0 && previousSeek < 0) ModLog.Info($"[Play {s.Id}] seekMs={m.LastSeekMs}");
+                if (m.CompletedSeeks != previousSeeks)
+                    ModLog.Info($"[Play {s.Id}] seekMs={m.LastSeekMs} kind={s.SeekKind} hitDelta={Math.Max(0, player.KernelCacheHitCount - s.SeekHits)}");
             }
         }
         catch (Exception ex) { ModLog.Warn($"Player diagnostics skipped ({ex.GetType().Name})"); }
@@ -315,7 +340,7 @@ public static class PlaybackCachePatches
             s.Closed = true;
             var m = s.Metrics;
             m.Pause(Environment.TickCount64);
-            ModLog.Info($"[Play {s.Id}] stalls={m.Stalls} waitingMs={m.WaitingMs(Environment.TickCount64)} lastSeekMs={m.LastSeekMs}");
+            ModLog.Info($"[Play {s.Id}] stalls={m.Stalls} waitingMs={m.WaitingMs(Environment.TickCount64)} lastSeekMs={m.LastSeekMs} seeks={m.CompletedSeeks} segments={s.Timeline.Segments.Count}");
         }
     }
 
@@ -407,9 +432,9 @@ public static class PlaybackCachePatches
                 __result += $"\n--- BaoMiHua+ · {decoder} · 流池 {pool} ---"
                     + $"\n下载/需求 {ratio}  |  建议策略 {BufferPolicy.Recommend(sample.Down, sample.Need, sample.Ahead)}"
                     + $"\n片源准备 {Millis(timing?.ResolveMs ?? -1)}  |  地址 {Millis(timing?.AddressMs ?? -1)}  |  原画字幕 {Millis(timing?.OriginalSubtitleMs ?? -1)}"
-                    + $"\n加载调用 {Millis(m.LoadMs)}  |  起播 {Millis(m.StartupMs)}  |  跳转 {Millis(m.LastSeekMs)}"
+                    + $"\n加载至播放 {Millis(m.LoadToPlayingMs)}  |  起播 {Millis(m.StartupMs)}  |  跳转 {Millis(m.LastSeekMs)}"
                     + $"\n卡顿 {m.Stalls} 次，共 {m.WaitingMs(Environment.TickCount64) / 1000d:F1} 秒  |  异常阶段 {m.ErrorStage ?? "无"}"
-                    + $"\n内核缓存 {cache}  |  极速快进 {(ModConfig.Current.FastSeekMode ? "开启" : "关闭")}"
+                    + $"\n内核缓存 {cache} · 估算 {s.Timeline.Segments.Count} 段  |  极速快进 {(ModConfig.Current.FastSeekMode ? "开启" : "关闭")}"
                     + $"\n{s.Temp}  ·  缓存 {CachePathPatches.FormatBytes(disk?.PlaybackBytes ?? -1)}  ·  剩余 {CachePathPatches.FormatBytes(disk?.FreeBytes ?? -1)}{disk?.Warning}"
                     + (state.SoftwareFallback ? "\n渲染已降级 · Ctrl+Shift+F 兼容模式重播" : "");
             }
@@ -521,170 +546,151 @@ public static class PlaybackCachePatches
         return false;
     }
 
-    private static bool TryGetAnchoredCacheRange(SeekBar bar, out double start, out double end, out double duration)
+    private static void RecordBuffer(Session session, MediaPlayerKitPlayer player, double pos,
+        double duration, long now, bool dragging)
     {
-        start = end = duration = 0;
-        try
+        var sample = Sample(player);
+        if (!session.HasFreshSample(sample) || dragging) return;
+        long hits = player.KernelCacheHitCount;
+        lock (session)
         {
-            if (bar.DataContext is not SeekBarViewModel vm ||
-                F_SeekManager?.GetValue(vm) is not SeekBarMediaManager manager ||
-                F_SeekPlayer?.GetValue(manager) is not MediaPlayerKitPlayer player ||
-                State(player).Active is not { } session || player.CurPlaybackItem != session.Item) return false;
-            duration = player.NaturalDuration.TotalSeconds;
-            if (duration <= 0 || session.Closed) return false;
-            var pos = TryGetNativePlayerTime(player, out var clock) ? clock : player.Position.TotalSeconds;
-            var sample = Sample(player);
-            if (!session.HasFreshSample(sample)) return false;
-            var ahead = sample.Ahead;
-            long hits = player.KernelCacheHitCount;
-            lock (session)
+            if (session.Closed) return;
+            if (ModConfig.Current.ShowBufferBarOnSeekBar)
+                session.Timeline.Sample(pos, sample.Ahead, duration, now, hits, dragging);
+            if (now >= session.NextStatsLog)
             {
-                var range = session.Range.Sample(pos, ahead, duration, Environment.TickCount64, hits, Input(manager).Dragging);
-                if (range == null) return false;
-                (start, end) = range.Value;
-                return true;
+                bool starting = session.Metrics.StartupMs < 0;
+                session.NextStatsLog = now + (starting ? 5000 : 15000);
+                string ratio = sample.Need > 0 && sample.Down >= 0 ? $"{sample.Down / sample.Need:F2}" : "-";
+                ModLog.Info($"[Play {session.Id}] sinceLoadMs={now - session.LoadAt} starting={starting} aheadSec={sample.Ahead:F1} speedRatio={ratio} cacheEnabled={player.KernelCacheEnabled} hits={hits} segments={session.Timeline.Segments.Count}");
             }
         }
-        catch { return false; }
+    }
+
+    private static bool ReadTimeline(SeekBar bar, List<BufferSegment> ranges, out double duration)
+    {
+        ranges.Clear();
+        duration = 0;
+        if (bar.DataContext is not SeekBarViewModel vm ||
+            F_SeekManager?.GetValue(vm) is not SeekBarMediaManager manager ||
+            F_SeekPlayer?.GetValue(manager) is not MediaPlayerKitPlayer player ||
+            State(player).Active is not { } session || player.CurPlaybackItem != session.Item) return false;
+        duration = player.NaturalDuration.TotalSeconds;
+        if (duration <= 0 || !double.IsFinite(duration)) return false;
+        var pos = TryGetNativePlayerTime(player, out var clock) ? clock : player.Position.TotalSeconds;
+        RecordBuffer(session, player, pos, duration, Environment.TickCount64, Input(manager).Dragging);
+        lock (session)
+        {
+            if (session.Closed || State(player).Active != session) return false;
+            ranges.AddRange(session.Timeline.Segments);
+        }
+        return ranges.Count > 0;
+    }
+
+    internal static Canvas AddTimeline(Grid grid, FrameworkElement track)
+    {
+        var overlay = new Canvas
+        {
+            Name = "BaoMiHuaPlusBufferBar", IsHitTestVisible = false,
+            VerticalAlignment = VerticalAlignment.Center, Height = 2
+        };
+        Grid.SetRow(overlay, Grid.GetRow(track));
+        Grid.SetColumn(overlay, Grid.GetColumn(track));
+        Grid.SetRowSpan(overlay, Grid.GetRowSpan(track));
+        Grid.SetColumnSpan(overlay, Grid.GetColumnSpan(track));
+        // Keep a thin strip on the top edge. The played fill mustn't hide earlier islands.
+        var handle = grid.Children.OfType<Microsoft.UI.Xaml.Controls.Primitives.Thumb>().FirstOrDefault();
+        int thumb = handle == null ? -1 : grid.Children.IndexOf(handle);
+        if (thumb >= 0) grid.Children.Insert(thumb, overlay);
+        else grid.Children.Add(overlay);
+        return overlay;
+    }
+
+    internal static void DrawTimeline(Canvas overlay, FrameworkElement track, IReadOnlyList<BufferSegment> ranges,
+        double duration)
+    {
+        double width = track.ActualWidth;
+        if (width <= 1 || duration <= 0 || ranges.Count == 0)
+        {
+            overlay.Visibility = Visibility.Collapsed;
+            return;
+        }
+        if (overlay.Visibility != Visibility.Visible) overlay.Visibility = Visibility.Visible;
+        var origin = track.TransformToVisual(overlay).TransformPoint(new Windows.Foundation.Point(0, 0));
+        double top = track is Slider ? -3 : origin.Y - 1;
+        int count = 0;
+        foreach (var range in ranges)
+        {
+            double start = Math.Clamp(range.Start / duration, 0, 1) * width;
+            double end = Math.Clamp(range.End / duration, 0, 1) * width;
+            if (end <= start) continue;
+            double length = Math.Min(width, Math.Max(1, end - start));
+            double left = origin.X + Math.Min(start, width - length);
+            if (overlay.Children.Count <= count)
+                overlay.Children.Add(new Border
+                {
+                    Background = new SolidColorBrush(Color.FromArgb(198, 212, 218, 225)),
+                    Height = 2, CornerRadius = new CornerRadius(1), IsHitTestVisible = false
+                });
+            var piece = (Border)overlay.Children[count++];
+            if (double.IsNaN(piece.Width) || Math.Abs(piece.Width - length) >= 0.25) piece.Width = length;
+            if (double.IsNaN(Canvas.GetLeft(piece)) || Math.Abs(Canvas.GetLeft(piece) - left) >= 0.25) Canvas.SetLeft(piece, left);
+            if (Canvas.GetTop(piece) != top) Canvas.SetTop(piece, top);
+            if (piece.Visibility != Visibility.Visible) piece.Visibility = Visibility.Visible;
+        }
+        for (int i = count; i < overlay.Children.Count; i++)
+            if (overlay.Children[i].Visibility != Visibility.Collapsed) overlay.Children[i].Visibility = Visibility.Collapsed;
     }
 
     private static void PostfixSeekBarCtor(SeekBar __instance)
     {
-        try
+        Canvas? overlay = null;
+        FrameworkElement? track = null;
+        Microsoft.UI.Dispatching.DispatcherQueueTimer? timer = null;
+        var ranges = new List<BufferSegment>();
+        void UpdateBar()
         {
-            Border? bufferBar = null;
-            FrameworkElement? trackRef = null;
-            Microsoft.UI.Dispatching.DispatcherQueueTimer? timer = null;
-            double lastLeftPx = -1;
-            double lastWidthPx = -1;
-
-            // Subtle, understated translucent gray (like YouTube / Bilibili track buffer bar)
-            var subtleGrayBrush = new SolidColorBrush(Color.FromArgb(95, 200, 200, 200));
-
-            void EnsureOverlay()
+            try
             {
-                if (bufferBar != null) return;
-                if (F_SeekSlider?.GetValue(__instance) is not Slider slider) return;
-
-                var trackElem = FindVisualChildByName(slider, "HorizontalTrackRect") as FrameworkElement;
-                if (trackElem != null && VisualTreeHelper.GetParent(trackElem) is Grid trackGrid)
+                if (!ModConfig.Current.ShowBufferBarOnSeekBar || !ReadTimeline(__instance, ranges, out var duration))
                 {
-                    bufferBar = new Border
-                    {
-                        Name = "BaoMiHuaPlusBufferBar",
-                        IsHitTestVisible = false,
-                        HorizontalAlignment = HorizontalAlignment.Left,
-                        VerticalAlignment = trackElem.VerticalAlignment,
-                        Height = trackElem.ActualHeight > 0 ? trackElem.ActualHeight : 4.0,
-                        Width = 0,
-                        CornerRadius = new CornerRadius(2),
-                        Background = subtleGrayBrush,
-                        Visibility = Visibility.Collapsed
-                    };
-                    Grid.SetRow(bufferBar, Grid.GetRow(trackElem));
-                    Grid.SetColumn(bufferBar, Grid.GetColumn(trackElem));
-                    Grid.SetRowSpan(bufferBar, Grid.GetRowSpan(trackElem));
-                    Grid.SetColumnSpan(bufferBar, Grid.GetColumnSpan(trackElem));
-
-                    // Insert right above the base background track, strictly UNDER the active played-progress bar & thumb
-                    int idx = trackGrid.Children.IndexOf(trackElem);
-                    if (idx >= 0 && idx + 1 <= trackGrid.Children.Count)
-                        trackGrid.Children.Insert(idx + 1, bufferBar);
-                    else
-                        trackGrid.Children.Add(bufferBar);
-
-                    trackRef = trackElem;
-                    ModLog.Info("SeekBar: attached timeline-anchored subtle gray buffer bar above HorizontalTrackRect");
+                    if (overlay != null) overlay.Visibility = Visibility.Collapsed;
                     return;
                 }
-
-                if (VisualTreeHelper.GetParent(slider) is Grid parentGrid)
+                if (overlay == null || track?.IsLoaded != true)
                 {
-                    bufferBar = new Border
-                    {
-                        Name = "BaoMiHuaPlusBufferBar",
-                        IsHitTestVisible = false,
-                        HorizontalAlignment = HorizontalAlignment.Left,
-                        VerticalAlignment = VerticalAlignment.Center,
-                        Height = 4.0,
-                        Width = 0,
-                        CornerRadius = new CornerRadius(2),
-                        Background = subtleGrayBrush,
-                        Visibility = Visibility.Collapsed
-                    };
-                    Grid.SetRow(bufferBar, Grid.GetRow(slider));
-                    Grid.SetColumn(bufferBar, Grid.GetColumn(slider));
-                    int idx = parentGrid.Children.IndexOf(slider);
-                    parentGrid.Children.Insert(Math.Max(0, idx), bufferBar);
-                    trackRef = slider;
-                    ModLog.Info("SeekBar: attached timeline-anchored subtle gray buffer bar in parent Grid (fallback)");
+                    if (F_SeekSlider?.GetValue(__instance) is not Slider slider) return;
+                    track = FindVisualChildByName(slider, "HorizontalTrackRect") as FrameworkElement ?? slider;
+                    if (VisualTreeHelper.GetParent(track) is not Grid grid) return;
+                    if (overlay != null && VisualTreeHelper.GetParent(overlay) is Grid old) old.Children.Remove(overlay);
+                    overlay = AddTimeline(grid, track);
                 }
+                DrawTimeline(overlay, track, ranges, duration);
             }
-
-            void UpdateBar()
-            {
-                if (!ModConfig.Current.ShowBufferBarOnSeekBar)
-                {
-                    if (bufferBar != null) bufferBar.Visibility = Visibility.Collapsed;
-                    return;
-                }
-
-                if (bufferBar == null) EnsureOverlay();
-                if (bufferBar == null || trackRef == null) return;
-
-                if (!TryGetAnchoredCacheRange(__instance, out double startSec, out double endSec, out double durSec)
-                    || durSec <= 0)
-                {
-                    bufferBar.Visibility = Visibility.Collapsed;
-                    return;
-                }
-
-                double trackWidth = trackRef.ActualWidth;
-                if (trackWidth <= 1) return;
-
-                double trackHeight = trackRef is Rectangle && trackRef.ActualHeight > 0 ? trackRef.ActualHeight : 4.0;
-                if (Math.Abs(bufferBar.Height - trackHeight) > 0.25)
-                {
-                    bufferBar.Height = trackHeight;
-                }
-
-                double leftPx = Math.Clamp(startSec / durSec, 0.0, 1.0) * trackWidth;
-                double rightPx = Math.Clamp(endSec / durSec, 0.0, 1.0) * trackWidth;
-                double widthPx = Math.Max(0, rightPx - leftPx);
-
-                if (Math.Abs(leftPx - lastLeftPx) > 0.5 || Math.Abs(widthPx - lastWidthPx) > 0.5)
-                {
-                    bufferBar.Margin = new Thickness(leftPx, 0, 0, 0);
-                    bufferBar.Width = widthPx;
-                    lastLeftPx = leftPx;
-                    lastWidthPx = widthPx;
-                }
-
-                bufferBar.Visibility = widthPx > 0.5 ? Visibility.Visible : Visibility.Collapsed;
-            }
-
-            __instance.Loaded += (_, _) =>
-            {
-                EnsureOverlay();
-                if (timer == null && __instance.DispatcherQueue != null)
-                {
-                    timer = __instance.DispatcherQueue.CreateTimer();
-                    timer.Interval = TimeSpan.FromMilliseconds(200);
-                    timer.Tick += (_, _) => UpdateBar();
-                }
-                timer?.Start();
-                UpdateBar();
-            };
-
-            __instance.Unloaded += (_, _) =>
+            catch (Exception ex)
             {
                 timer?.Stop();
-            };
+                if (overlay != null) overlay.Visibility = Visibility.Collapsed;
+                ModLog.Warn($"Buffer timeline disabled for this seek bar: {ex.Message}");
+            }
         }
-        catch (Exception ex)
+
+        __instance.Loaded += (_, _) =>
         {
-            ModLog.Error("PostfixSeekBarCtor failed", ex);
-        }
+            if (timer == null)
+            {
+                timer = __instance.DispatcherQueue.CreateTimer();
+                timer.Interval = TimeSpan.FromMilliseconds(200);
+                timer.Tick += (_, _) => UpdateBar();
+            }
+            timer.Start();
+            UpdateBar();
+        };
+        __instance.Unloaded += (_, _) =>
+        {
+            timer?.Stop();
+            if (overlay != null) overlay.Visibility = Visibility.Collapsed;
+        };
     }
 
     private static DependencyObject? FindVisualChildByName(DependencyObject root, string name)

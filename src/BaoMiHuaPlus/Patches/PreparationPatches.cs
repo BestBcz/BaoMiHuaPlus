@@ -121,18 +121,31 @@ internal static class PreparationPatches
     private static async Task<ModelResult> ObserveModel(Task<ModelResult> task, Preparation scope)
     {
         bool success = false;
+        string outcome = "exception";
         try
         {
             var result = await task.ConfigureAwait(false);
             success = result.Success && result.Model != null;
+            outcome = success ? "ready" : !result.Success ? "provider-failed" : "no-model";
             if (result.Model != null) Models.AddOrUpdate(result.Model, scope);
             return result;
+        }
+        catch (OperationCanceledException)
+        {
+            outcome = "cancelled";
+            throw;
+        }
+        catch (Exception ex)
+        {
+            // The provider's raw message can include signed URLs or file paths.
+            outcome = ex.GetType().Name;
+            throw;
         }
         finally
         {
             scope.ResolveMs = Environment.TickCount64 - scope.Start;
             scope.Shared = null;
-            ModLog.Info($"[Play {scope.Id}] resolveMs={scope.ResolveMs} addressMs={scope.AddressMs} originalSubMs={scope.OriginalSubtitleMs} queryMs={scope.SubtitleMs} merged={scope.Merged} success={success}");
+            ModLog.Info($"[Play {scope.Id}] resolveMs={scope.ResolveMs} addressMs={scope.AddressMs} originalSubMs={scope.OriginalSubtitleMs} queryMs={scope.SubtitleMs} merged={scope.Merged} success={success} outcome={outcome}");
         }
     }
 

@@ -231,7 +231,7 @@ public static class UpdateBannerPatches
             {
                 if (restartImmediately)
                 {
-                    var (okLaunch, msgLaunch) = UpdateService.LaunchDetachedUpdaterAndExit(relaunchAfterApply: true);
+                    var (okLaunch, msgLaunch) = await UpdateService.LaunchDetachedUpdaterAndExitAsync();
                     if (!okLaunch)
                     {
                         await UpdateUiHelper.ShowSimpleDialogAsync(page.XamlRoot, "启动更新失败", msgLaunch);
@@ -291,7 +291,7 @@ public static class UpdateBannerPatches
             {
                 infoBar.Severity = InfoBarSeverity.Success;
                 infoBar.Message = "校验通过，正在重启网易爆米花并应用更新...";
-                var (okLaunch, msgLaunch) = UpdateService.LaunchDetachedUpdaterAndExit(relaunchAfterApply: true);
+                var (okLaunch, msgLaunch) = await UpdateService.LaunchDetachedUpdaterAndExitAsync();
                 if (!okLaunch)
                 {
                     infoBar.Severity = InfoBarSeverity.Warning;

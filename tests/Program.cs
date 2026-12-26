@@ -58,6 +58,7 @@ internal static partial class Program
         CachePathPatches.Install(harmony);
         PosterWallPatches.Install(harmony);
         ActorFilmographyPatches.Install(harmony);
+        ThemeSurfacePatches.Install(harmony);
         SettingsUiPatches.Install(harmony);
         UpdateBannerPatches.Install(harmony);
         foreach (var item in PatchHealthTracker.GetSnapshot())
@@ -67,6 +68,7 @@ internal static partial class Program
 
     private static async Task RunTests()
     {
+        await TestUpdater();
         await TestThemes();
         TestPolicy();
         TestMetrics();

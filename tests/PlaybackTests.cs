@@ -76,15 +76,39 @@ internal static partial class Program
             longRun.Position(now, i / 10d);
         }
         Check(longRun.Stalls == 6 && longRun.WaitingMs(1800000) == 12000, "30 minute simulated event sequence");
-        var range = new BufferRange();
-        var before = range.Sample(10, 60, 300, 1000, 1, false);
-        range.Seek(40, 2000, 1);
-        Check(range.Sample(40, 60, 300, 2200, 1, false) == before, "ignore delayed buffer stats");
-        Check(range.Sample(40, 30, 300, 3400, 2, false) == (10d,70d), "hit preserves range");
-        range.Seek(50, 4000, 2);
-        Check(range.Sample(50, 10, 300, 5300, 2, false) == (50d,60d), "miss reanchors range");
-        Check(range.Sample(230, 10, 300, 5500, 2, true) == (50d,60d), "drag anchored");
-        Check(new BufferRange().Sample(0, 0, 300, 5600, 2, false) == null, "new session isolated");
+        Check(m.LoadToPlayingMs == 400 && m.BeforeLoadMs == 100, "async startup separate from load call");
+        m.Seek(4000, 88); m.Pause(4020);
+        Check(m.CompletedSeeks == 2 && m.LastSeekMs == 10, "cancelled jump keeps last finished seek");
+
+        var map = new BufferTimeline();
+        (double, double)[] Ranges() => map.Segments.Select(r => (r.Start, r.End)).ToArray();
+        map.Sample(10, 60, 300, 1000, 1, false);
+        map.Seek(40, 2000, 1);
+        map.Sample(40, 60, 300, 2200, 1, false);
+        Check(Ranges().SequenceEqual([(10d,70d)]), "ignore delayed buffer stats");
+        map.Sample(40, 30, 300, 3400, 2, false);
+        Check(Ranges().SequenceEqual([(10d,70d)]), "hit preserves range");
+        map.Seek(200, 4000, 2);
+        map.Sample(200, 30, 300, 5400, 2, false);
+        Check(!map.Contains(200), "unchanged old stats not pasted onto seek position");
+        map.Sample(200, 15, 300, 5600, 2, false);
+        map.Sample(210, 15, 300, 5900, 2, false);
+        map.Sample(50, 120, 300, 6000, 2, true);
+        Check(Ranges().SequenceEqual([(10d,70d),(200d,225d)]) && !map.Contains(90), "disjoint windows survive drag");
+        map.Seek(115, 6100, 2);
+        map.Sample(115, 17, 300, 7600, 2, false);
+        Check(Ranges().SequenceEqual([(10d,70d),(115d,132d),(200d,225d)]), "backward seek inserts in order");
+        map.Sample(68, 139, 300, 7800, 2, false);
+        Check(Ranges().SequenceEqual([(10d,225d)]), "bridging windows merge");
+        map.Sample(294, 16, 300, 7900, 2, false);
+        map.Seek(40, 8000, 2);
+        map.Sample(40, 0, 300, 11000, 2, false);
+        map.Sample(double.NaN, 50, 300, 11100, 2, false);
+        Check(Ranges().SequenceEqual([(10d,40d),(294d,300d)]), "empty miss trims only affected span and clips at end");
+        map.Sample(0, 5, 120, 12000, 0, false);
+        Check(Ranges().SequenceEqual([(0d,5d)]) && new BufferTimeline().Segments.Count == 0, "duration and session isolation");
+        for (int i = 0; i < 90; i++) map.Sample(i, 0.5, 120, 13000+i, 0, false);
+        Check(map.Segments.Count == BufferTimeline.Limit && map.Contains(89) && !map.Contains(0), "bounded history");
     }
 
     private static int _requests;
