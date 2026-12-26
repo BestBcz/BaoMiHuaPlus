@@ -64,7 +64,7 @@ public static class ActorIndexService
 {
     public static readonly string IndexPath = Path.Combine(ModConfig.ModRootDir, "actor_index.json");
     private static readonly object StoreLock = new();
-    private static ActorIndexStore? _store;
+    private static volatile ActorIndexStore? _store;
     private static int _isScanning;
     private static readonly AsyncLocal<bool> ScanContext = new();
     internal static bool IsScanRequest => ScanContext.Value;
@@ -87,10 +87,12 @@ public static class ActorIndexService
             {
                 if (File.Exists(IndexPath))
                 {
-                    var json = File.ReadAllText(IndexPath);
-                    var loaded = JsonSerializer.Deserialize<ActorIndexStore>(json);
-                    if (loaded != null)
+                    using var input = File.OpenRead(IndexPath);
+                    var loaded = JsonSerializer.Deserialize<ActorIndexStore>(input);
+                    if (loaded?.Media != null)
                     {
+                        foreach (var key in loaded.Media.Where(p => p.Value == null).Select(p => p.Key).ToArray())
+                            loaded.Media.Remove(key);
                         _store = loaded;
                         ModLog.Info($"ActorIndexService: loaded {_store.Media.Count} indexed media entries.");
                         return _store;
@@ -106,11 +108,16 @@ public static class ActorIndexService
         }
     }
 
-    // Caller holds StoreLock. The deadline starts with the first change, not the last.
+    // During scans keep periodic checkpoints, but avoid rewriting the entire
+    // library after every 25 details. Completion, cancellation and exit flush.
+    internal static int? FlushDelay(int changes, bool scanning) =>
+        changes == 1 ? (scanning ? 30000 : 5000) :
+        changes == (scanning ? 250 : 25) ? 0 : null;
+
+    // Caller holds StoreLock. The deadline starts with the first change.
     private static void MarkDirty()
     {
-        if (++_dirty == 1) FlushTimer.Change(5000, Timeout.Infinite);
-        if (_dirty == 25) FlushTimer.Change(0, Timeout.Infinite);
+        if (FlushDelay(++_dirty, IsScanRequest) is int delay) FlushTimer.Change(delay, Timeout.Infinite);
     }
 
     internal static void FlushPending()
@@ -125,11 +132,12 @@ public static class ActorIndexService
                 _dirty = 0;
                 FlushTimer.Change(Timeout.Infinite, Timeout.Infinite);
             }
+            string tmp = IndexPath + "." + Environment.ProcessId + ".tmp";
             try
             {
                 Directory.CreateDirectory(ModConfig.ModRootDir);
-                string tmp = IndexPath + "." + Environment.ProcessId + ".tmp";
-                File.WriteAllText(tmp, JsonSerializer.Serialize(snapshot));
+                using (var output = new FileStream(tmp, FileMode.Create, FileAccess.Write, FileShare.None))
+                    JsonSerializer.Serialize(output, snapshot);
                 File.Move(tmp, IndexPath, overwrite: true);
             }
             catch (Exception ex)
@@ -279,17 +287,21 @@ public static class ActorIndexService
     public static async Task<List<ActorWorkItem>> FindLibraryWorksForActorAsync(string? actorTmdbId, string actorName)
     {
         var resultMap = new Dictionary<string, ActorWorkItem>(StringComparer.Ordinal);
-        var store = GetStore();
-
-        // 1. Local indexed library matches (exact crew match by tmdb_id or name)
-        lock (StoreLock)
+        // Copy references under the lock, then search crew lists off the UI
+        // thread. Index updates replace records instead of editing crew lists.
+        await Task.Run(() =>
         {
-            foreach (var media in store.Media.Values)
+            var store = GetStore();
+            IndexedMedia[] titles;
+            lock (StoreLock) titles = store.Media.Values.ToArray();
+            var name = actorName?.Trim();
+            bool hasId = !string.IsNullOrWhiteSpace(actorTmdbId);
+            foreach (var media in titles)
             {
                 if (media.Crew == null || media.Crew.Count == 0) continue;
-                var match = media.Crew.FirstOrDefault(c =>
-                    (!string.IsNullOrWhiteSpace(actorTmdbId) && string.Equals(c.TmdbId, actorTmdbId, StringComparison.Ordinal))
-                    || string.Equals(c.Name?.Trim(), actorName?.Trim(), StringComparison.OrdinalIgnoreCase));
+                var match = media.Crew.FirstOrDefault(c => c != null &&
+                    ((hasId && string.Equals(c.TmdbId, actorTmdbId, StringComparison.Ordinal))
+                    || (!string.IsNullOrEmpty(name) && string.Equals(c.Name?.Trim(), name, StringComparison.OrdinalIgnoreCase))));
 
                 if (match != null)
                 {
@@ -312,7 +324,7 @@ public static class ActorIndexService
                     };
                 }
             }
-        }
+        });
 
         // 2. Also query BaoMiHua's own library search API by actor name (some server versions index cast!)
         try
@@ -358,6 +370,15 @@ public static class ActorIndexService
             .ThenBy(x => x.Title, StringComparer.Ordinal)
             .ToList();
     }
+
+    // Pull work only when a slot is available. A large library must not
+    // allocate a waiting task and a cancellation callback per title.
+    internal static Task ProcessDetailsAsync<T>(IEnumerable<T> items, CancellationToken ct,
+        Func<T, CancellationToken, ValueTask> process) =>
+        Parallel.ForEachAsync(items, new ParallelOptions
+        {
+            MaxDegreeOfParallelism = 3, CancellationToken = ct, TaskScheduler = TaskScheduler.Default
+        }, process);
 
     public static async Task<(int totalInLibrary, int newlyIndexed)> ScanLibraryAsync(Action<string>? onProgress = null,
         CancellationToken ct = default, bool refreshLibrary = false)
@@ -456,6 +477,7 @@ public static class ActorIndexService
             }
 
             totalDiscovered = discovered.Count;
+            ct.ThrowIfCancellationRequested();
             var store = GetStore();
             var toFetch = new List<(int mediaType, string tmdbId, string title, string poster, string year, string vote)>();
 
@@ -494,16 +516,15 @@ public static class ActorIndexService
             ModLog.Info($"ScanLibraryAsync: discovered={totalDiscovered}, needCrewFetch={toFetch.Count}");
 
             int done = 0;
-            using var sem = new SemaphoreSlim(3, 3);
-            var tasks = toFetch.Select(async item =>
+            await ProcessDetailsAsync(toFetch, ct, async (item, token) =>
             {
-                if (ct.IsCancellationRequested) return;
-                await sem.WaitAsync(ct).ConfigureAwait(false);
+                token.ThrowIfCancellationRequested();
                 try
                 {
                     if (item.mediaType == 2)
                     {
                         var detail = await NtHelper.Query_MoviesDetails(item.tmdbId).ConfigureAwait(false);
+                        token.ThrowIfCancellationRequested();
                         if (detail?.data?.tmdb_id == item.tmdbId)
                         {
                             IndexMovieDetail(detail.data, item.poster);
@@ -514,15 +535,16 @@ public static class ActorIndexService
                     else if (item.mediaType == 3)
                     {
                         var detail = await NtHelper.Query_TVSeriesDetails(item.tmdbId).ConfigureAwait(false);
+                        token.ThrowIfCancellationRequested();
                         if (detail?.data?.tmdb_id == item.tmdbId)
                         {
                             if (refreshLibrary)
                             {
                                 var result = await LibraryCatalog.InspectSeriesAsync(detail.data, async (id, season) =>
                                 {
-                                    await Task.Delay(120, ct).ConfigureAwait(false);
+                                    await Task.Delay(120, token).ConfigureAwait(false);
                                     return await NtHelper.Query_TVSeriesSeasonEpisodeList(id, season).ConfigureAwait(false);
-                                }, ct).ConfigureAwait(false);
+                                }, token).ConfigureAwait(false);
                                 IndexSeries(detail.data, item.poster, result.Analysis, result.Partial);
                                 if (result.Partial) Interlocked.Increment(ref incomplete);
                             }
@@ -531,9 +553,9 @@ public static class ActorIndexService
                         }
                         else Interlocked.Increment(ref incomplete);
                     }
-                    await Task.Delay(120, ct).ConfigureAwait(false);
+                    await Task.Delay(120, token).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
+                catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
                 catch (Exception ex)
                 {
                     Interlocked.Increment(ref incomplete);
@@ -542,13 +564,10 @@ public static class ActorIndexService
                 finally
                 {
                     int cur = Interlocked.Increment(ref done);
-                    sem.Release();
                     onProgress?.Invoke(refreshLibrary ? $"检查作品 {cur} / {toFetch.Count}" :
                         $"正在建立演员索引：{cur} / {toFetch.Count}（共 {totalDiscovered} 部影片）...");
                 }
-            }).ToList();
-
-            await Task.WhenAll(tasks).ConfigureAwait(false);
+            }).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
             string warning = incomplete > 0 ? " 部分目录或详情未完整返回。" : "";
             onProgress?.Invoke($"本次发现 {totalDiscovered} 部，更新 {newlyIndexed} 部详情。{warning}");

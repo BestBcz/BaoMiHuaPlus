@@ -1123,19 +1123,36 @@ public static class SettingsUiPatches
         body.Children.Add(PosterWallPanel.Create(page, SaveSettings));
         body.Children.Add(MakeDivider(dividerBrush));
         var actorSection = new StackPanel { Spacing = 8 };
-        var (idxTotal, idxCrew) = ActorIndexService.GetIndexStats();
         var idxStatus = new TextBlock
         {
-            Text = $"本地演员索引：已收录 {idxCrew} / {idxTotal} 部库中影片（不填 TMDB Key 也能查库内作品）",
+            Text = "正在读取本地演员索引…",
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap
         };
         idxStatus.Opacity = 0.78;
+        bool scanStarted = false;
+        async void LoadStats(object sender, RoutedEventArgs e)
+        {
+            idxStatus.Loaded -= LoadStats;
+            try
+            {
+                var (total, crew) = await Task.Run(ActorIndexService.GetIndexStats);
+                if (!scanStarted)
+                    idxStatus.Text = $"本地演员索引：已收录 {crew} / {total} 部库中影片（不填 TMDB Key 也能查库内作品）";
+            }
+            catch (Exception ex)
+            {
+                if (!scanStarted) idxStatus.Text = "暂时无法读取本地演员索引。";
+                ModLog.Warn($"Index statistics unavailable ({ex.GetType().Name})");
+            }
+        }
+        idxStatus.Loaded += LoadStats;
 
         var idxScanBtn = new Button { Content = "扫描媒体库建立演员索引" };
         CancellationTokenSource? scanCancellation = null;
         idxScanBtn.Click += async (_, _) =>
         {
+            scanStarted = true;
             if (scanCancellation != null)
             {
                 scanCancellation.Cancel();

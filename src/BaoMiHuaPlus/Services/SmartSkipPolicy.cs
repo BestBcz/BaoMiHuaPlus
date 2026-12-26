@@ -45,7 +45,6 @@ internal sealed class SmartSkipPolicy
         // still not evidence that the viewer played across the boundary.
         bool jump = delta < -0.25 || delta > elapsed * 0.004 + 0.75;
         bool advancing = playing && delta > 0 && elapsed is > 0 and <= MaxTickGapMs && !jump;
-        bool wasStalled = _previousAt - _lastProgressAt >= StalledMs;
         _previous = valid && !seeking ? position : double.NaN;
         _previousAt = nowMs;
         if (valid) _furthest = Math.Max(_furthest, position);
@@ -91,9 +90,14 @@ internal sealed class SmartSkipPolicy
 
         // Playing can survive a stall. Ignore repeated clock values briefly, then
         // wait for progress. After a stall or a blocked UI, offer a full countdown.
-        if (elapsed > MaxTickGapMs || (wasStalled && advancing)) _started = null;
+        // Evaluate the gap before recording this tick. The media clock may
+        // advance through the entire cancel window while the UI is blocked.
+        if (_started.HasValue && nowMs - _lastProgressAt >= StalledMs)
+        {
+            if (!(delta > 0)) return new(true, false, false, 0);
+            _started = null;
+        }
         if (!_started.HasValue || advancing) _lastProgressAt = nowMs;
-        if (nowMs - _lastProgressAt >= StalledMs) return new(true, false, false, 0);
         _started ??= nowMs;
         long remaining = CountdownMs - (nowMs - _started.Value);
         if (remaining > 0) return new(true, false, false, (int)((remaining + 999) / 1000));
