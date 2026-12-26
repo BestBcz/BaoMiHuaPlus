@@ -24,7 +24,7 @@ internal sealed class SkipDraft
 internal static class SmartSkipEditor
 {
     public static void Open(FrameworkElement anchor, string? seasonKey, string itemKey, bool series, SkipDraft draft,
-        Func<double> getPosition, double duration, Func<bool> isCurrent, Action closed)
+        SkipRule? suggestion, Func<double> getPosition, double duration, Func<bool> isCurrent, Action closed)
     {
         DispatcherQueueTimer? timer = null;
         Flyout? flyout = null;
@@ -77,7 +77,7 @@ internal static class SmartSkipEditor
                 return;
             }
             flyout = new Flyout();
-            flyout.Content = CreatePanel(anchor, seasonKey, itemKey, series, draft, getPosition, duration,
+            flyout.Content = CreatePanel(anchor, seasonKey, itemKey, series, draft, suggestion, getPosition, duration,
                 StillCurrent, Dismiss, out var remember);
             flyout.Closed += (_, _) =>
             {
@@ -102,7 +102,8 @@ internal static class SmartSkipEditor
     }
 
     private static FrameworkElement CreatePanel(FrameworkElement anchor, string? seasonKey, string itemKey, bool series,
-        SkipDraft draft, Func<double> getPosition, double duration, Func<bool> stillCurrent, Action dismiss, out Action remember)
+        SkipDraft draft, SkipRule? suggestion, Func<double> getPosition, double duration, Func<bool> stillCurrent,
+        Action dismiss, out Action remember)
     {
         const int tail = SmartSkipResolver.TailSeconds;
         bool hasSeason = series && !string.IsNullOrWhiteSpace(seasonKey);
@@ -217,9 +218,11 @@ internal static class SmartSkipEditor
             draft.ScopeKey = key;
         };
         bool confirmingClear = false;
+        Action? resetLearning = null;
         void ResetHint()
         {
             confirmingClear = false;
+            resetLearning?.Invoke();
             bool season = key == seasonKey;
             clear.Content = season ? "清除本季" : series ? "清除本集" : "清除此片";
             clear.IsEnabled = (season ? seasonRule : itemRule) != null;
@@ -234,21 +237,55 @@ internal static class SmartSkipEditor
             if (!draft.Fields.TryGetValue(key, out var text))
             {
                 var rule = key == itemKey ? itemRule ?? seasonRule : seasonRule;
-                text = rule == null ? ["", "", "", ""] :
-                    [rule.IntroStart.ToString(), rule.IntroEnd.ToString(), rule.OutroStartRemaining.ToString(), rule.OutroEndRemaining.ToString()];
+                text = ["", "", "", ""];
+                if (rule is { IntroEnd: > 0 })
+                    (text[0], text[1]) = (rule.IntroStart.ToString(), rule.IntroEnd.ToString());
+                if (rule is { OutroStartRemaining: > 0 })
+                    (text[2], text[3]) = (rule.OutroStartRemaining.ToString(), rule.OutroEndRemaining.ToString());
             }
             for (int i = 0; i < fields.Length; i++) fields[i].Text = text[i];
             ResetHint();
         }
-        scope.SelectionChanged += (_, _) =>
+        void SwitchScope()
         {
             if (discardDraft || !stillCurrent() || scope.SelectedIndex < 0) return;
+            string nextKey = scope.SelectedIndex == 1 ? seasonKey! : itemKey;
+            if (key == nextKey) return;
             draft.Fields[key] = ReadFields();
-            key = scope.SelectedIndex == 1 ? seasonKey! : itemKey;
+            key = nextKey;
             LoadScope();
-        };
+        }
+        scope.SelectionChanged += (_, _) => SwitchScope();
         foreach (var field in fields) field.TextChanged += (_, _) => ResetHint();
         LoadScope();
+
+        if (hasSeason && cfg.SmartSkip.LearnSeries)
+        {
+            string FillSeason(SkipRule proposed)
+            {
+                var latest = cfg.SmartSkip.GetRule(seasonKey!);
+                if (seasonRule != latest || proposed != SkipLearning.Suggest(cfg.SmartSkip.GetSamples(seasonKey!), duration, latest))
+                    return "本季记录已更新，请重新打开标记面板。";
+                var merged = SkipLearning.Merge(seasonRule, proposed, duration);
+                if (merged == null) return "建议与当前标记或片长不符，未填入。";
+                scope.SelectedIndex = 1;
+                SwitchScope();
+                if (key != seasonKey) return "未切换到本季，建议未填入。";
+
+                // Treat even a partially typed pair as a draft, including an explicit zero.
+                bool Empty(int i) => fields[i].Text.Length == 0 && fields[i + 1].Text.Length == 0;
+                bool intro = proposed.IntroEnd > 0 && seasonRule is not { IntroEnd: > 0 } && Empty(0);
+                bool outro = proposed.OutroStartRemaining > 0 && seasonRule is not { OutroStartRemaining: > 0 } && Empty(2);
+                if (!intro && !outro) return "本季已有标记或草稿，未覆盖。";
+                if (intro)
+                    (fields[0].Text, fields[1].Text) = (merged.IntroStart.ToString(), merged.IntroEnd.ToString());
+                if (outro)
+                    (fields[2].Text, fields[3].Text) = (merged.OutroStartRemaining.ToString(), merged.OutroEndRemaining.ToString());
+                return "已填入本季草稿。";
+            }
+            var learning = CreateLearningPanel(seasonKey!, suggestion, stillCurrent, FillSeason, ResetHint, out resetLearning);
+            body.Children.Insert(1, learning);
+        }
 
         void Persist(SkipRule? rule)
         {
@@ -268,6 +305,7 @@ internal static class SmartSkipEditor
         {
             if (!stillCurrent()) return;
             if (confirmingClear) { Persist(null); return; }
+            ResetHint();
             confirmingClear = true;
             clear.Content = "确认清除";
             status.Text = key == seasonKey ? "清除本季标记？已单独保存的各集标记将保留。" : "清除已保存的标记？";
@@ -296,7 +334,74 @@ internal static class SmartSkipEditor
         return new ScrollViewer
         {
             Content = body, VerticalScrollBarVisibility = ScrollBarVisibility.Auto,
-            MaxHeight = Math.Clamp(anchor.XamlRoot.Size.Height - 90, 140, 520)
+            MaxHeight = Math.Clamp(anchor.XamlRoot.Size.Height - 90, 140, 640)
         };
+    }
+
+    private static FrameworkElement CreateLearningPanel(string seasonKey, SkipRule? suggestion, Func<bool> stillCurrent,
+        Func<SkipRule, string> fillSeason, Action resetHint, out Action resetLearning)
+    {
+        var cfg = ModConfig.Current;
+        var samples = cfg.SmartSkip.GetSamples(seasonKey);
+        int Count(SkipPart part) => samples.Where(s => s.Part == part).Select(s => s.Episode).Distinct().Count();
+        string summary = $"本季学习 · 片头 {Count(SkipPart.Intro)} 集，片尾 {Count(SkipPart.Outro)} 集";
+        if (suggestion is { IntroEnd: > 0 })
+            summary += $"\n片头建议 · 已播放 {suggestion.IntroStart} → {suggestion.IntroEnd} 秒";
+        if (suggestion is { OutroStartRemaining: > 0 })
+            summary += $"\n片尾建议 · 剩余 {suggestion.OutroStartRemaining} → {suggestion.OutroEndRemaining} 秒";
+        if (suggestion != null) summary += "\n仅填空缺片段，核对并保存后生效。单集标记优先。";
+
+        var panel = new StackPanel { Spacing = 4 };
+        var info = new TextBlock { Text = summary, FontSize = 12, TextWrapping = TextWrapping.Wrap };
+        panel.Children.Add(info);
+        var buttons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6 };
+        panel.Children.Add(buttons);
+        var padding = new Thickness(6, 4, 6, 4);
+        if (suggestion != null)
+        {
+            var fill = new Button { Content = "填入本季", Padding = padding };
+            fill.Click += (_, _) =>
+            {
+                if (!stillCurrent() || !cfg.SmartSkip.LearnSeries) return;
+                resetHint();
+                info.Text = summary + "\n" + fillSeason(suggestion);
+            };
+            buttons.Children.Add(fill);
+        }
+        bool confirming = false;
+        var clear = new Button { Padding = padding, IsEnabled = samples.Length > 0 };
+        buttons.Children.Add(clear);
+        resetLearning = () =>
+        {
+            confirming = false;
+            clear.Content = "清除本季学习记录";
+            info.Text = summary;
+        };
+        resetLearning();
+        clear.Click += (_, _) =>
+        {
+            if (!stillCurrent() || !cfg.SmartSkip.LearnSeries) return;
+            if (!confirming)
+            {
+                resetHint();
+                confirming = true;
+                clear.Content = "确认清除记录";
+                info.Text = "清除本季学习记录？已保存的标记和草稿都会保留。";
+                return;
+            }
+            resetHint();
+            try
+            {
+                if (cfg.TryClearSkipHistory(seasonKey))
+                {
+                    buttons.Visibility = Visibility.Collapsed;
+                    info.Text = summary = "本季学习记录已清除，已保存的标记和草稿已保留。";
+                    return;
+                }
+            }
+            catch (Exception ex) { ModLog.Error("Could not clear smart skip history", ex); }
+            info.Text = "清除学习记录失败，请检查插件目录的写入权限后重试。";
+        };
+        return panel;
     }
 }

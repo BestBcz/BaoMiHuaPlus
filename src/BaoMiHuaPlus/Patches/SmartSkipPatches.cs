@@ -18,9 +18,13 @@ using Windows.UI;
 
 namespace BaoMiHuaPlus.Patches;
 
-internal static class SmartSkipPatches
+internal static partial class SmartSkipPatches
 {
-    private sealed class SeekTracker { internal long Version; }
+    private sealed class SeekTracker
+    {
+        internal long Version;
+        internal volatile LearningState? Active;
+    }
     private static readonly ConditionalWeakTable<MediaPlayerKitPlayer, SeekTracker> Seeks = new();
     private static PropertyInfo? _model;
     private static FieldInfo? _player, _service;
@@ -31,7 +35,7 @@ internal static class SmartSkipPatches
 
     internal static void Install(Harmony harmony)
     {
-        PatchGroup.Install(harmony, typeof(SmartSkipPatches), "smart_skip", "智能跳过片头片尾", group =>
+        bool installed = PatchGroup.Install(harmony, typeof(SmartSkipPatches), "smart_skip", "智能跳过片头片尾", group =>
         {
             _model = typeof(PlayerPage)
                 .GetProperties(BindingFlags.Instance | BindingFlags.NonPublic | BindingFlags.Public)
@@ -42,12 +46,15 @@ internal static class SmartSkipPatches
                 prefix: nameof(BeforeSeek));
             group.Add(AccessTools.Constructor(typeof(PlayerPage), Type.EmptyTypes), postfix: nameof(AfterPage));
         });
+        if (installed) InstallLearning(harmony);
     }
 
     // Includes keyboard and programmatic seeks, even when the pointer is up.
-    private static void BeforeSeek(MediaPlayerKitPlayer __instance)
+    private static void BeforeSeek(MediaPlayerKitPlayer __instance, TimeSpan __0)
     {
-        if (Seeks.TryGetValue(__instance, out var tracker)) Interlocked.Increment(ref tracker.Version);
+        if (!Seeks.TryGetValue(__instance, out var tracker)) return;
+        Interlocked.Increment(ref tracker.Version);
+        tracker.Active?.Capture.Target(__0.TotalSeconds, Environment.TickCount64);
     }
 
     private static void AfterPage(PlayerPage __instance)
@@ -85,6 +92,14 @@ internal static class SmartSkipPatches
         internal readonly SkipDraft Draft = new();
         internal readonly SmartSkipPolicy Policy = policy;
         internal readonly SeekTracker Tracker = Seeks.GetValue(player, _ => new());
+        internal LearningState? Learning;
+        internal void StopLearning()
+        {
+            if (Learning == null) return;
+            if (Tracker.Active == Learning) Tracker.Active = null;
+            Learning.Capture.Cancel();
+            Learning = null;
+        }
         internal long LastSeek;
         internal bool Moved => LastSeek != Interlocked.Read(ref Tracker.Version);
     }
@@ -148,6 +163,7 @@ internal static class SmartSkipPatches
         {
             if (_disposed) return;
             _disposed = true;
+            _view?.StopLearning();
             _view = null;
             _timer.Stop();
             _timer.Tick -= OnTick;
@@ -165,6 +181,7 @@ internal static class SmartSkipPatches
         private Viewing? Bind()
         {
             if (_view != null && IsCurrent(_view)) return _view;
+            _view?.StopLearning();
             if (_player?.GetValue(_vm) is not MediaPlayerKitPlayer player ||
                 player.CurPlaybackItem is not { } item || _vm.Media?.PlayRelatedInfo is not { } info ||
                 _vm.Media.PlaybackItem is not { IsValueCreated: true } lazy ||
@@ -203,6 +220,7 @@ internal static class SmartSkipPatches
                 view.Player.NaturalDuration.TotalSeconds <= SmartSkipResolver.TailSeconds)
             {
                 _view?.Policy.Suspend();
+                _view?.StopLearning();
                 _bar.Visibility = Visibility.Collapsed;
                 return;
             }
@@ -212,6 +230,7 @@ internal static class SmartSkipPatches
             long version = Interlocked.Read(ref view.Tracker.Version);
             bool seeking = _vm.SeekBarPointerInteracting || view.LastSeek != version;
             view.LastSeek = version;
+            UpdateLearning(view, position, duration, _editing || _vm.SkipButtonVisible);
             _shown = _editing ? null : Offer(view, position, duration);
             var decision = view.Policy.Tick(position, duration, _shown?.Range, _shown?.Automatic == true,
                 player.PlaybackState == MediaPlaybackState.Playing, seeking, Environment.TickCount64,
@@ -233,7 +252,8 @@ internal static class SmartSkipPatches
             Set(_cancel, show && (!native || countdown), native
                 ? $"{decision.Countdown} 秒后{label} · 取消" : countdown ? "取消" : "本次不跳");
             Set(_undo, decision.CanUndo && !_editing && !_vm.SeekBarPointerInteracting);
-            Set(_edit, view.Scope.ItemKey != null && (_editing || !_vm.ControlsPanelHidden));
+            Set(_edit, view.Scope.ItemKey != null && (_editing || !_vm.ControlsPanelHidden),
+                view.Learning?.Suggestion == null ? "片头片尾" : "片头片尾 · 有建议");
             _bar.Visibility = _bar.Children.Any(c => c.Visibility == Visibility.Visible)
                 ? Visibility.Visible : Visibility.Collapsed;
         }
@@ -252,6 +272,7 @@ internal static class SmartSkipPatches
             if (!CanAct(view)) return;
             double position = view.Player.Position.TotalSeconds;
             if (Offer(view, position, view.Player.NaturalDuration.TotalSeconds) != offer) return;
+            view.Learning?.Capture.Cancel();
             view.Player.Position = TimeSpan.FromSeconds(offer.Range.End);
             view.Policy.MarkSkipped(position, Environment.TickCount64);
             _shown = null;
@@ -261,6 +282,7 @@ internal static class SmartSkipPatches
         private void Undo()
         {
             if (_view is not { } view || !CanAct(view)) return;
+            view.Learning?.Capture.Cancel();
             if (view.Policy.TakeUndo(Environment.TickCount64) is double target &&
                 target >= 0 && target < view.Player.NaturalDuration.TotalSeconds)
                 view.Player.Position = TimeSpan.FromSeconds(target);
@@ -273,7 +295,9 @@ internal static class SmartSkipPatches
             double duration = view.Player.NaturalDuration.TotalSeconds;
             _editing = true;
             view.Policy.Rebind();
+            UpdateLearning(view, view.Player.Position.TotalSeconds, duration, blocked: true);
             SmartSkipEditor.Open(_edit, view.Scope.SeasonKey, key, view.Scope.Series, view.Draft,
+                view.Learning?.Suggestion,
                 () => view.Player.Position.TotalSeconds, duration,
                 () => IsCurrent(view) && Math.Abs(view.Player.NaturalDuration.TotalSeconds - duration) < 1,
                 () => _editing = false);

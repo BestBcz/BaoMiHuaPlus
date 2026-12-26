@@ -73,6 +73,9 @@ internal static partial class Program
         SmartSkipPolicyTests();
         SmartSkipConfigTests();
         SmartSkipResolverTests();
+        SkipLearningTests();
+        SkipHistoryTests();
+        ManualSeekCaptureTests();
         TestPosterHandlers();
         await TestUpdateCheckRecovery();
         await TestUpdater();
