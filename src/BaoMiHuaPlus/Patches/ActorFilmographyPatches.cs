@@ -537,12 +537,26 @@ public static class ActorFilmographyPatches
                         Width = 420
                     };
                     var saveKeyBtn = new Button { Content = "保存并加载" };
+                    var saveError = new TextBlock
+                    {
+                        Text = ModConfig.Current.SaveWarning ?? string.Empty,
+                        TextWrapping = TextWrapping.Wrap,
+                        Visibility = ModConfig.Current.SaveWarning == null ? Visibility.Collapsed : Visibility.Visible
+                    };
                     saveKeyBtn.Click += async (_, _) =>
                     {
                         var val = keyBox.Text?.Trim() ?? string.Empty;
                         if (string.IsNullOrEmpty(val)) return;
-                        ModConfig.Current.TmdbApiKey = val;
-                        ModConfig.Current.Save();
+                        var cfg = ModConfig.Current;
+                        var oldKey = cfg.TmdbApiKey;
+                        cfg.TmdbApiKey = val;
+                        if (!cfg.TrySave())
+                        {
+                            cfg.TmdbApiKey = oldKey;
+                            saveError.Text = cfg.SaveWarning ?? "密钥保存失败，请重试。";
+                            saveError.Visibility = Visibility.Visible;
+                            return;
+                        }
                         await RefreshListsAsync();
                     };
                     var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
@@ -557,6 +571,7 @@ public static class ActorFilmographyPatches
                         TextWrapping = TextWrapping.Wrap
                     });
                     tmdbPanel.Children.Add(row);
+                    tmdbPanel.Children.Add(saveError);
                 }
                 else
                 {

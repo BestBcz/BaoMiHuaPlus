@@ -1,6 +1,21 @@
 # BaoMiHua+ 验证记录
 
-验证环境为 Windows x64、.NET SDK 8.0.428、网易爆米花 PC 客户端 1.2.6。测试进程使用独立配置和临时目录。测试工具、测试数据及官方程序集均不随插件分发。
+测试进程使用独立配置和临时目录。测试工具、测试数据及官方程序集均不随插件分发。
+
+## v1.3.4-rc.1 稳定性检查
+
+在 Windows x64 上从仓库根目录执行。客户端位于其他目录时，请在第一条命令加上 `-p:BaoMiHuaDir="客户端目录"`。第二条命令可独立执行，无需客户端。
+
+```powershell
+dotnet run --project tests\BaoMiHuaPlus.Tests.csproj -c Release
+powershell.exe -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\tests\Test-UpdateRollback.ps1
+```
+
+- `StabilityTests.cs` 覆盖配置缺失、截断、JSON null、备份冲突、文件读写占用和释放后重试。校验代理和直连的证书验证回调均为空，保留各自的连接策略。更新检查使用可控的本地结果和取消信号，覆盖取消、并发排队、超时、缓存和重试，不向 GitHub 发请求。
+- `Test-UpdateRollback.ps1` 在临时目录创建测试安装，使用真实文件锁触发替换及恢复失败，核对原文件、新增文件、配置保护、清单隔离、启动器退出码与恢复标记。若检测到真实客户端运行，脚本会跳过需要检查运行进程的启动器测试。
+- 以上检查不覆盖真实账号播放、完整 WinUI 窗口交互或在线更新。
+
+下列历史记录的验证环境为 Windows x64、.NET SDK 8.0.428、网易爆米花 PC 客户端 1.2.6。
 
 ## v1.3.3 详情页延迟加载与深色配色
 
