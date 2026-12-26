@@ -1,5 +1,6 @@
 using System.Diagnostics;
 using System.Reflection;
+using BaoMiHuaPlus.Helpers;
 using BaoMiHuaPlus.Services;
 using Filmly;
 using Filmly.Helpers;
@@ -612,7 +613,7 @@ public static class ActorFilmographyPatches
             dialog.Resources["ContentDialogMinWidth"] = 720.0;
 
             _ = RefreshListsAsync();
-            await dialog.ShowAsync();
+            await ThemeUiHelper.ShowDialogAsync(dialog);
         }
         catch (Exception ex)
         {

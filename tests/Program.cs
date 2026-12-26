@@ -67,6 +67,7 @@ internal static partial class Program
 
     private static async Task RunTests()
     {
+        await TestThemes();
         TestPolicy();
         TestMetrics();
         await TestPreparation();

@@ -1,27 +1,14 @@
 using BaoMiHuaPlus.Services;
-using Filmly.Helpers;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
+using Windows.UI;
 
 namespace BaoMiHuaPlus.Helpers;
 
 public static class UpdateUiHelper
 {
-    public static Brush? TryGetThemeBrush(string key)
-    {
-        try
-        {
-            if (Application.Current?.Resources != null && Application.Current.Resources.TryGetValue(key, out var val) && val is Brush b)
-            {
-                return b;
-            }
-        }
-        catch { }
-        return null;
-    }
-
     public static Style? TryGetThemeStyle(string key)
     {
         try
@@ -83,8 +70,8 @@ public static class UpdateUiHelper
             CornerRadius = new CornerRadius(6),
             BorderThickness = new Thickness(1),
             Padding = new Thickness(12, 10, 12, 10),
-            BorderBrush = TryGetThemeBrush("CardStrokeColorDefaultBrush"),
-            Background = TryGetThemeBrush("LayerFillColorDefaultBrush"),
+            BorderBrush = new SolidColorBrush(Color.FromArgb(46, 128, 128, 128)),
+            Background = new SolidColorBrush(Color.FromArgb(18, 128, 128, 128)),
             Child = notesBox
         };
         bodyStack.Children.Add(notesFrame);
@@ -107,7 +94,7 @@ public static class UpdateUiHelper
 
         try
         {
-            var result = await ContentDialogHelper.ShowAsync(dlg, ContentDialogHelper.ConflictBehavior.ReturnNone);
+            var result = await ThemeUiHelper.ShowDialogAsync(dlg);
             if (result == ContentDialogResult.Primary)
             {
                 UpdateService.OpenReleasePage(rel.ReleaseUrl);
@@ -138,7 +125,7 @@ public static class UpdateUiHelper
 
         try
         {
-            var res = await ContentDialogHelper.ShowAsync(dlg, ContentDialogHelper.ConflictBehavior.ReturnNone);
+            var res = await ThemeUiHelper.ShowDialogAsync(dlg);
             if (res == ContentDialogResult.Primary && !string.IsNullOrEmpty(openUrl))
             {
                 UpdateService.OpenReleasePage(openUrl);

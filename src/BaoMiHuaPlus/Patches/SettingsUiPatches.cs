@@ -5,6 +5,7 @@ using System.Text.Json;
 using BaoMiHuaPlus.Helpers;
 using BaoMiHuaPlus.Services;
 using Filmly;
+using Filmly.Contracts.Services;
 using Filmly.Views;
 using HarmonyLib;
 using Microsoft.UI.Text;
@@ -21,7 +22,6 @@ public static class SettingsUiPatches
     private static readonly FieldInfo? F_ScrollViewer = AccessTools.Field(typeof(SettingsPage), "Mm");
     private static readonly FieldInfo? F_AboutExpander = AccessTools.Field(typeof(SettingsPage), "Mr");
     private static readonly FieldInfo? F_HwAccelSwitch = AccessTools.Field(typeof(SettingsPage), "MT");
-    private static readonly FieldInfo? F_AiCardBorder = AccessTools.Field(typeof(SettingsPage), "Ms");
 
     public static void Install(Harmony harmony)
     {
@@ -57,8 +57,7 @@ public static class SettingsUiPatches
                 }
 
                 var nativeExpander = F_AboutExpander?.GetValue(__instance) as Expander;
-                var nativeCardBorder = F_AiCardBorder?.GetValue(__instance) as Border;
-                var panel = BuildModSettingsPanel(__instance, host, nativeExpander, nativeCardBorder);
+                var panel = BuildModSettingsPanel(__instance, host, nativeExpander);
                 host.Children.Add(panel);
                 injected = true;
                 ModLog.Info($"SettingsUiPatches: injected native collapsible BaoMiHua+ panel (children={host.Children.Count})");
@@ -129,27 +128,13 @@ public static class SettingsUiPatches
     private static UIElement BuildModSettingsPanel(
         SettingsPage page,
         StackPanel host,
-        Expander? nativeExpander,
-        Border? nativeCardBorder)
+        Expander? nativeExpander)
     {
         var cfg = ModConfig.Current;
-        var secondaryBrush = UpdateUiHelper.TryGetThemeBrush("TextFillColorSecondaryBrush");
-        var tertiaryBrush = UpdateUiHelper.TryGetThemeBrush("TextFillColorTertiaryBrush") ?? secondaryBrush;
-        var dividerBrush = UpdateUiHelper.TryGetThemeBrush("DividerStrokeColorDefaultBrush")
-                        ?? UpdateUiHelper.TryGetThemeBrush("CardStrokeColorDefaultBrush")
-                        ?? new SolidColorBrush(Color.FromArgb(26, 128, 128, 128));
-        var cardBg = nativeExpander?.Background
-                  ?? nativeCardBorder?.Background
-                  ?? UpdateUiHelper.TryGetThemeBrush("CardBackgroundFillColorDefaultBrush");
-        var cardBorder = nativeExpander?.BorderBrush
-                      ?? nativeCardBorder?.BorderBrush
-                      ?? UpdateUiHelper.TryGetThemeBrush("CardStrokeColorDefaultBrush");
-        var subtleBg = UpdateUiHelper.TryGetThemeBrush("SubtleFillColorSecondaryBrush")
-                    ?? UpdateUiHelper.TryGetThemeBrush("ControlFillColorSecondaryBrush")
-                    ?? new SolidColorBrush(Color.FromArgb(18, 128, 128, 128));
-        var accentBrush = UpdateUiHelper.TryGetThemeBrush("AccentTextFillColorPrimaryBrush")
-                       ?? UpdateUiHelper.TryGetThemeBrush("SystemAccentColorBrush")
-                       ?? new SolidColorBrush(Color.FromArgb(255, 0, 103, 192));
+        // Text and card surfaces inherit WinUI's live theme. A brush copied from
+        // Application.Resources here would keep the initial theme after a switch.
+        var dividerBrush = new SolidColorBrush(Color.FromArgb(46, 128, 128, 128));
+        var subtleBg = new SolidColorBrush(Color.FromArgb(28, 128, 128, 128));
         var accentButtonStyle = UpdateUiHelper.TryGetThemeStyle("AccentButtonStyle");
 
         var container = new StackPanel
@@ -169,7 +154,6 @@ public static class SettingsUiPatches
             FontWeight = sampleHeader?.FontWeight ?? FontWeights.Normal,
             Margin = new Thickness(0, 4, 0, 4)
         };
-        if (sampleHeader?.Foreground != null) sectionHeader.Foreground = sampleHeader.Foreground;
         container.Children.Add(sectionHeader);
 
         // === Native-matched collapsible Expander (collapsed by default) ===
@@ -181,8 +165,6 @@ public static class SettingsUiPatches
             Padding = new Thickness(20, 14, 20, 18)
         };
         if (nativeExpander?.Style != null) expander.Style = nativeExpander.Style;
-        if (cardBg != null) expander.Background = cardBg;
-        if (cardBorder != null) expander.BorderBrush = cardBorder;
         if (nativeExpander != null)
         {
             expander.BorderThickness = nativeExpander.BorderThickness;
@@ -214,7 +196,13 @@ public static class SettingsUiPatches
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(2, 0, 0, 0)
         };
-        if (accentBrush != null) headerIcon.Foreground = accentBrush;
+        var accentBrush = new SolidColorBrush();
+        void RefreshAccent() => accentBrush.Color = container.ActualTheme == ElementTheme.Dark
+            ? Color.FromArgb(255, 151, 192, 255)
+            : Color.FromArgb(255, 0, 91, 169);
+        container.Loaded += (_, _) => RefreshAccent();
+        container.ActualThemeChanged += (_, _) => RefreshAccent();
+        headerIcon.Foreground = accentBrush;
         Grid.SetColumn(headerIcon, 0);
         headerGrid.Children.Add(headerIcon);
 
@@ -238,7 +226,7 @@ public static class SettingsUiPatches
             {
                 Text = $"v{ModMetadata.PluginVersion}",
                 FontSize = 11,
-                Foreground = secondaryBrush ?? new SolidColorBrush(Color.FromArgb(180, 128, 128, 128))
+                Opacity = 0.78
             }
         };
         titleRow.Children.Add(versionPill);
@@ -265,8 +253,7 @@ public static class SettingsUiPatches
             TextWrapping = TextWrapping.NoWrap,
             TextTrimming = TextTrimming.CharacterEllipsis
         };
-        if (secondaryBrush != null) headerSummaryText.Foreground = secondaryBrush;
-        else headerSummaryText.Opacity = 0.72;
+        headerSummaryText.Opacity = 0.78;
 
         headerMid.Children.Add(titleRow);
         headerMid.Children.Add(headerSummaryText);
@@ -280,8 +267,7 @@ public static class SettingsUiPatches
             VerticalAlignment = VerticalAlignment.Center,
             Margin = new Thickness(8, 0, 2, 0)
         };
-        if (tertiaryBrush != null) expandHintText.Foreground = tertiaryBrush;
-        else expandHintText.Opacity = 0.6;
+        expandHintText.Opacity = 0.78;
         Grid.SetColumn(expandHintText, 2);
         headerGrid.Children.Add(expandHintText);
 
@@ -291,6 +277,17 @@ public static class SettingsUiPatches
 
         // --- Expander Body ---
         var body = new StackPanel { Spacing = 14, HorizontalAlignment = HorizontalAlignment.Stretch };
+
+        try
+        {
+            body.Children.Add(ThemeUiHelper.CreateSelector(page.ViewModel, App.GetService<IThemeSelectorService>()));
+            body.Children.Add(MakeDivider(dividerBrush));
+            PatchHealthTracker.Record("theme", "外观主题", true);
+        }
+        catch (Exception ex)
+        {
+            PatchHealthTracker.Record("theme", "外观主题", false, ex.Message);
+        }
 
         void RefreshHeaderSummary()
         {
@@ -302,22 +299,19 @@ public static class SettingsUiPatches
             if (!string.IsNullOrEmpty(snap.PendingStagedVersion))
             {
                 headerBadge.Visibility = Visibility.Visible;
-                headerBadge.Background = new SolidColorBrush(Color.FromArgb(32, 16, 124, 16));
-                headerBadgeText.Foreground = new SolidColorBrush(Color.FromArgb(255, 16, 124, 16));
+                headerBadge.Background = new SolidColorBrush(Color.FromArgb(48, 40, 180, 90));
                 headerBadgeText.Text = $"待重启更新 v{snap.PendingStagedVersion}";
             }
             else if (snap.HasUpdate && !snap.IsDismissed && snap.Latest != null)
             {
                 headerBadge.Visibility = Visibility.Visible;
-                headerBadge.Background = new SolidColorBrush(Color.FromArgb(28, 0, 103, 192));
-                headerBadgeText.Foreground = accentBrush;
+                headerBadge.Background = new SolidColorBrush(Color.FromArgb(48, 70, 145, 255));
                 headerBadgeText.Text = $"有新版本 v{snap.Latest.Version}";
             }
             else if (snap.PatchDegraded || !snap.CurrentSupportsBaoMiHua)
             {
                 headerBadge.Visibility = Visibility.Visible;
-                headerBadge.Background = new SolidColorBrush(Color.FromArgb(34, 216, 122, 0));
-                headerBadgeText.Foreground = new SolidColorBrush(Color.FromArgb(255, 186, 98, 0));
+                headerBadge.Background = new SolidColorBrush(Color.FromArgb(48, 225, 145, 0));
                 headerBadgeText.Text = snap.PatchDegraded ? "部分补丁待适配" : "爆米花已升级";
             }
             else
@@ -347,8 +341,7 @@ public static class SettingsUiPatches
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap
         };
-        if (secondaryBrush != null) verMetaText.Foreground = secondaryBrush;
-        else verMetaText.Opacity = 0.72;
+        verMetaText.Opacity = 0.78;
 
         verLeft.Children.Add(verTitleText);
         verLeft.Children.Add(verMetaText);
@@ -604,7 +597,6 @@ public static class SettingsUiPatches
             "启动时后台自动检查更新",
             "每 12 小时静默检查一次不卡启动；检测到爆米花客户端升级或补丁异常时会立即检查。",
             cfg.AutoCheckUpdates,
-            secondaryBrush,
             v => { cfg.AutoCheckUpdates = v; cfg.Save(); }));
 
         var mirrorRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
@@ -648,8 +640,7 @@ public static class SettingsUiPatches
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap
         };
-        if (secondaryBrush != null) shortcutDesc.Foreground = secondaryBrush;
-        else shortcutDesc.Opacity = 0.72;
+        shortcutDesc.Opacity = 0.78;
         shortcutLeft.Children.Add(shortcutDesc);
         Grid.SetColumn(shortcutLeft, 0);
         shortcutRow.Children.Add(shortcutLeft);
@@ -732,16 +723,8 @@ public static class SettingsUiPatches
 
         var dirInfoText = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap };
         var diskUsageText = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap };
-        if (secondaryBrush != null)
-        {
-            dirInfoText.Foreground = secondaryBrush;
-            diskUsageText.Foreground = tertiaryBrush ?? secondaryBrush;
-        }
-        else
-        {
-            dirInfoText.Opacity = 0.8;
-            diskUsageText.Opacity = 0.72;
-        }
+        dirInfoText.Opacity = 0.8;
+        diskUsageText.Opacity = 0.72;
 
         int dirGeneration = 0;
         async void RefreshDirLabels()
@@ -911,8 +894,7 @@ public static class SettingsUiPatches
             Text = "策略在下次创建播放内核时生效。切回自定义可恢复之前的数值。F9 可查看已应用的参数和策略建议。",
             FontSize = 12, TextWrapping = TextWrapping.Wrap
         };
-        if (secondaryBrush != null) bufHint.Foreground = secondaryBrush;
-        else bufHint.Opacity = 0.72;
+        bufHint.Opacity = 0.78;
         bufSection.Children.Add(presetBox);
         bufSection.Children.Add(maxBufLabel);
         bufSection.Children.Add(maxBufSlider);
@@ -927,7 +909,7 @@ public static class SettingsUiPatches
         body.Children.Add(MakeToggleRow(
             "极速快进响应",
             "单次跳转跳过 60 毫秒防抖，连续操作仍合并处理。缓冲阈值由播放策略控制。",
-            cfg.FastSeekMode, secondaryBrush, v => { cfg.FastSeekMode = v; cfg.Save(); }));
+            cfg.FastSeekMode, v => { cfg.FastSeekMode = v; cfg.Save(); }));
 
         var poolBox = new ComboBox { Header = "百度网盘多连接流池", MinWidth = 185 };
         foreach (string label in BufferPolicy.PoolNames) poolBox.Items.Add(label);
@@ -948,25 +930,22 @@ public static class SettingsUiPatches
         body.Children.Add(MakeToggleRow(
             "合并百度网盘字幕请求（实验性）",
             "同一次起播中共享重复查询的字幕列表，失败后允许重新获取。默认关闭。",
-            cfg.MergeBaiduSubtitleRequests, secondaryBrush, v => { cfg.MergeBaiduSubtitleRequests = v; cfg.Save(); }));
+            cfg.MergeBaiduSubtitleRequests, v => { cfg.MergeBaiduSubtitleRequests = v; cfg.Save(); }));
 
         body.Children.Add(MakeToggleRow(
             "进度条显示已缓冲进度",
             "根据内核缓冲时长和缓存命中情况估算浅灰区间，拖动时固定位置。",
             cfg.ShowBufferBarOnSeekBar,
-            secondaryBrush,
             v => { cfg.ShowBufferBarOnSeekBar = v; cfg.Save(); }));
 
         body.Children.Add(MakeToggleRow(
             "播放时默认展开内置状态监控浮层",
             "显示网速、缓冲秒数、内核磁盘缓存命中与码率。无论开关与否，播放时随时可按 F9 或 Ctrl+Shift+D 切换。",
             cfg.AutoShowStatsHud,
-            secondaryBrush,
             v => { cfg.AutoShowStatsHud = v; cfg.Save(); }));
 
         var posterDescTb = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap };
-        if (secondaryBrush != null) posterDescTb.Foreground = secondaryBrush;
-        else posterDescTb.Opacity = 0.72;
+        posterDescTb.Opacity = 0.78;
 
         void RefreshPosterStatsLabel()
         {
@@ -1029,7 +1008,6 @@ public static class SettingsUiPatches
             "详情页演员点击查看关联作品",
             "点击电影/剧集详情页中的演员或导演头像，弹出库内关联作品与可选 TMDB 完整作品列表。",
             cfg.EnableActorFilmography,
-            secondaryBrush,
             v => { cfg.EnableActorFilmography = v; cfg.Save(); }));
 
         body.Children.Add(MakeDivider(dividerBrush));
@@ -1045,8 +1023,7 @@ public static class SettingsUiPatches
             FontSize = 12,
             TextWrapping = TextWrapping.Wrap
         };
-        if (secondaryBrush != null) idxStatus.Foreground = secondaryBrush;
-        else idxStatus.Opacity = 0.78;
+        idxStatus.Opacity = 0.78;
 
         var idxScanBtn = new Button { Content = "扫描媒体库建立演员索引" };
         CancellationTokenSource? scanCancellation = null;
@@ -1112,8 +1089,7 @@ public static class SettingsUiPatches
             TextWrapping = TextWrapping.Wrap,
             VerticalAlignment = VerticalAlignment.Center
         };
-        if (tertiaryBrush != null) footerText.Foreground = tertiaryBrush;
-        else footerText.Opacity = 0.55;
+        footerText.Opacity = 0.78;
         Grid.SetColumn(footerText, 0);
         footerRow.Children.Add(footerText);
 
@@ -1253,7 +1229,7 @@ public static class SettingsUiPatches
         Background = brush
     };
 
-    private static Grid MakeToggleRow(string title, string desc, bool initial, Brush? secondaryBrush, Action<bool> onChanged)
+    private static Grid MakeToggleRow(string title, string desc, bool initial, Action<bool> onChanged)
     {
         var grid = new Grid { ColumnSpacing = 16 };
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
@@ -1262,8 +1238,7 @@ public static class SettingsUiPatches
         var left = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
         left.Children.Add(new TextBlock { Text = title, FontSize = 14, FontWeight = FontWeights.Medium });
         var descTb = new TextBlock { Text = desc, FontSize = 12, TextWrapping = TextWrapping.Wrap };
-        if (secondaryBrush != null) descTb.Foreground = secondaryBrush;
-        else descTb.Opacity = 0.72;
+        descTb.Opacity = 0.78;
         left.Children.Add(descTb);
         Grid.SetColumn(left, 0);
 

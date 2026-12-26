@@ -12,6 +12,7 @@
     <ProjectReference Include="..\src\BaoMiHuaPlus\BaoMiHuaPlus.csproj" />
     <Reference Include="BaoMiHua" HintPath="$(BaoMiHuaDir)\BaoMiHua.dll" Private="false" />
     <Reference Include="BaoMiHua.Core" HintPath="$(BaoMiHuaDir)\BaoMiHua.Core.dll" Private="false" />
+    <Reference Include="Microsoft.WinUI" HintPath="$(BaoMiHuaDir)\Microsoft.WinUI.dll" Private="false" />
     <AssemblyMetadata Include="HostPath" Value="$(BaoMiHuaDir)" />
   </ItemGroup>
 </Project>
