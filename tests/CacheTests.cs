@@ -48,12 +48,18 @@ internal static partial class Program
             catch (IOException) { return false; }
         }
         void Add(int id) => ActorIndexService.IndexMovieDetail(new() { tmdb_id = prefix + "-" + id + "#", name = "Test movie" });
+        // Poll metadata only. Opening the old index in a tight loop can block its replacement on Windows.
+        static long IndexSize() => new FileInfo(ActorIndexService.IndexPath) is { Exists: true } file ? file.Length : 0;
+        bool WaitForSave(int id, int timeoutMs)
+        {
+            var oldSize = IndexSize();
+            Add(id);
+            return SpinWait.SpinUntil(() => IndexSize() > oldSize && Saved(id), timeoutMs);
+        }
         for (int i = 1; i <= 24; i++) Add(i);
         Check(!Saved(24), "batch defers partial index");
-        Add(25);
-        Check(SpinWait.SpinUntil(() => Saved(25), 2000), "batch threshold");
-        Add(26);
-        Check(SpinWait.SpinUntil(() => Saved(26), 7000), "five second deadline");
+        Check(WaitForSave(25, 2000), "batch threshold");
+        Check(WaitForSave(26, 7000), "five second deadline");
         Add(27);
         await ActorIndexService.ScanLibraryAsync(ct: new CancellationToken(true));
         Check(Saved(27) && !ActorIndexService.IsScanning, "cancelled scan flushes remaining changes");

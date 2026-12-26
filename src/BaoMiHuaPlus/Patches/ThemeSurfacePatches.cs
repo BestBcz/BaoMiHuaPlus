@@ -1,4 +1,5 @@
 using System.Reflection;
+using System.Runtime.InteropServices.WindowsRuntime;
 using BaoMiHuaPlus.Services;
 using Filmly.Views;
 using HarmonyLib;
@@ -6,8 +7,10 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Controls.Primitives;
+using Microsoft.UI.Xaml.Documents;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Media.Imaging;
+using Windows.Foundation.Collections;
 using Windows.UI;
 using Windows.UI.ViewManagement;
 
@@ -58,12 +61,15 @@ internal static class ThemeSurfacePatches
         private readonly HashSet<FrameworkElement> _watched = [];
         private int _generation;
         private bool _queued;
+        private Action? _cancelLayout;
         private static Color Rgb(byte r, byte g, byte b, byte a = 255) => Color.FromArgb(a, r, g, b);
 
+        private static Color DetailBackground(byte alpha = 255) => Rgb(35, 40, 46, alpha);
+
         // Retain native style and template bindings when returning to light mode.
-        private void Set(FrameworkElement element, DependencyProperty property, object value)
+        private void Set(DependencyObject element, DependencyProperty property, object value)
         {
-            if (element.GetBindingExpression(property) != null) return;
+            if (element is FrameworkElement view && view.GetBindingExpression(property) != null) return;
             var old = element.ReadLocalValue(property);
             element.SetValue(property, value);
             _undo.Add(() =>
@@ -78,6 +84,8 @@ internal static class ThemeSurfacePatches
         {
             _generation++;
             _queued = false;
+            _cancelLayout?.Invoke();
+            _cancelLayout = null;
             for (int i = _undo.Count - 1; i >= 0; i--)
                 try { _undo[i](); } catch { }
             _undo.Clear();
@@ -111,7 +119,42 @@ internal static class ThemeSurfacePatches
             });
         }
 
-        private void Visit(Page page, DependencyObject node)
+        // The host initially collapses the detail content. Only after layout are the
+        // cover and the new item templates present in the visual tree.
+        private void AfterLayout(Page page)
+        {
+            if (_cancelLayout != null) return;
+            void Ready(object? sender, object args)
+            {
+                page.LayoutUpdated -= Ready;
+                _cancelLayout = null;
+                Schedule(page);
+            }
+            page.LayoutUpdated += Ready;
+            _cancelLayout = () => page.LayoutUpdated -= Ready;
+        }
+
+        private void WatchDetail(Page page, FrameworkElement element, DependencyProperty property)
+        {
+            if (!_watched.Add(element)) return;
+            void Resized(object sender, SizeChangedEventArgs args)
+            {
+                if (args.PreviousSize.Width == 0 || args.PreviousSize.Height == 0) Schedule(page);
+            }
+            void ItemsChanged(IObservableVector<object> sender, IVectorChangedEventArgs args) => AfterLayout(page);
+            var token = element.RegisterPropertyChangedCallback(property, (_, _) => AfterLayout(page));
+            element.SizeChanged += Resized;
+            var items = (element as ItemsControl)?.Items;
+            if (items != null) items.VectorChanged += ItemsChanged;
+            _undo.Add(() =>
+            {
+                element.UnregisterPropertyChangedCallback(property, token);
+                element.SizeChanged -= Resized;
+                if (items != null) items.VectorChanged -= ItemsChanged;
+            });
+        }
+
+        private void Visit(Page page, DependencyObject node, bool seasonTabs = false)
         {
             if (node is Frame or ContentDialog or ScrollBar || node is FrameworkElement { Name: "BaoMiHuaPlusSettingsPanel" }) return;
             if (surface == Surface.Shell)
@@ -127,8 +170,20 @@ internal static class ThemeSurfacePatches
             }
             else if (surface == Surface.Detail)
             {
-                if (node is ScrollViewer { Name: "PageScrollViewer" } scroll && Light(scroll.Background))
-                    Set(scroll, Control.BackgroundProperty, new SolidColorBrush(Rgb(35, 40, 46)));
+                if (node is ScrollViewer { Name: "PageScrollViewer" } scroll)
+                {
+                    WatchDetail(page, scroll, UIElement.VisibilityProperty);
+                    if (Light(scroll.Background))
+                        Set(scroll, Control.BackgroundProperty, new SolidColorBrush(DetailBackground()));
+                }
+                if (node is ItemsControl items)
+                {
+                    seasonTabs |= items.Name == "SeasonTabItemsControl";
+                    WatchDetail(page, items, ItemsControl.ItemsSourceProperty);
+                }
+                if (node is Image { Source: BitmapImage { UriSource: { } more } } image &&
+                    more.Scheme == "ms-appx" && more.AbsolutePath.Equals("/Assets/Icons/film-info-more-bg-light.png", StringComparison.OrdinalIgnoreCase))
+                    StyleDescriptionLink(image);
                 if (node is Grid grid)
                 {
                     if (grid.Background is LinearGradientBrush gradient &&
@@ -136,36 +191,43 @@ internal static class ThemeSurfacePatches
                     {
                         var fade = new LinearGradientBrush { StartPoint = gradient.StartPoint, EndPoint = gradient.EndPoint };
                         foreach (var stop in gradient.GradientStops)
-                            fade.GradientStops.Add(new GradientStop { Offset = stop.Offset, Color = Rgb(35, 40, 46, stop.Color.A) });
+                        {
+                            // Keep light titles legible even on a bright poster.
+                            if (stop.Offset == 1 && stop.Color.A == 255 && fade.GradientStops.Count == 1)
+                                fade.GradientStops.Add(new GradientStop { Offset = 0.65, Color = DetailBackground(218) });
+                            fade.GradientStops.Add(new GradientStop { Offset = stop.Offset, Color = DetailBackground(stop.Color.A) });
+                        }
                         Set(grid, Panel.BackgroundProperty, fade);
                     }
                     else if (grid.Background is SolidColorBrush { Color: { R: 249, G: 249, B: 249, A: 255 } })
-                        Set(grid, Panel.BackgroundProperty, new SolidColorBrush(Rgb(35, 40, 46)));
+                        Set(grid, Panel.BackgroundProperty, new SolidColorBrush(DetailBackground()));
                 }
-                if (node is Border separator && Dim(separator.Background) && (separator.Height == 1 || separator.Width == 1))
-                    Set(separator, Border.BackgroundProperty, new SolidColorBrush(Rgb(255, 255, 255, 44)));
-                if (node is ListBox list && _watched.Add(list))
+                if (node is Border border)
                 {
-                    void Changed(object sender, SizeChangedEventArgs args) => Schedule(page);
-                    list.SizeChanged += Changed;
-                    var token = list.RegisterPropertyChangedCallback(ItemsControl.ItemsSourceProperty, (_, _) => Schedule(page));
-                    _undo.Add(() =>
-                    {
-                        list.SizeChanged -= Changed;
-                        list.UnregisterPropertyChangedCallback(ItemsControl.ItemsSourceProperty, token);
-                    });
+                    if (Dim(border.Background) && (border.Height == 1 || border.Width == 1))
+                        Set(border, Border.BackgroundProperty, new SolidColorBrush(Rgb(255, 255, 255, 44)));
+                    if (seasonTabs && border.Height == 3 && Dim(border.Background))
+                        Set(border, Border.BackgroundProperty, new SolidColorBrush(Rgb(145, 190, 255)));
                 }
+                if (seasonTabs && node is Button tab && Dim(tab.Foreground))
+                    Set(tab, Control.ForegroundProperty, new SolidColorBrush(Rgb(241, 244, 248)));
             }
 
-            if (node is Button button && Light(button.Background))
+            if (node is Button button)
             {
-                if (button.Name.EndsWith("SwitchArrow", StringComparison.Ordinal) && button.Content is Image)
+                bool arrow = surface == Surface.Detail && button.Content is Image &&
+                    button.Name.EndsWith("SwitchArrow", StringComparison.Ordinal);
+                if (arrow)
+                {
+                    Set(button, Control.PaddingProperty, new Thickness(0));
                     Set(button, ContentControl.ContentProperty, new FontIcon
                     {
                         Glyph = button.Name.StartsWith("Left", StringComparison.Ordinal) ? "\uE76B" : "\uE76C",
-                        FontSize = 11
+                        FontSize = 12
                     });
-                Set(button, Control.BackgroundProperty, new SolidColorBrush(Rgb(61, 69, 79)));
+                }
+                if (arrow || Light(button.Background))
+                    Set(button, Control.BackgroundProperty, new SolidColorBrush(Rgb(61, 69, 79)));
             }
             if (node is TextBlock text && Dim(text.Foreground))
                 Set(text, TextBlock.ForegroundProperty, new SolidColorBrush(Rgb(207, 214, 223)));
@@ -173,7 +235,31 @@ internal static class ThemeSurfacePatches
                 Set(glyph, IconElement.ForegroundProperty, new SolidColorBrush(Rgb(207, 214, 223)));
 
             for (int i = 0, count = VisualTreeHelper.GetChildrenCount(node); i < count; i++)
-                Visit(page, VisualTreeHelper.GetChild(node, i));
+                Visit(page, VisualTreeHelper.GetChild(node, i), seasonTabs);
+        }
+
+        private void StyleDescriptionLink(Image image)
+        {
+            // The native "more" link sits on top of a 48x16 white bitmap.
+            // Replace just the mask, retaining its visibility binding and the link's click handler.
+            var mask = new WriteableBitmap(48, 16);
+            var row = new byte[mask.PixelWidth * 4];
+            var color = DetailBackground();
+            for (int x = 0; x < mask.PixelWidth; x++)
+            {
+                // Premultiplied BGRA. Leave a 16-pixel fade before the opaque link.
+                int a = Math.Min(255, x * 255 / 16);
+                row[x * 4] = (byte)(color.B * a / 255);
+                row[x * 4 + 1] = (byte)(color.G * a / 255);
+                row[x * 4 + 2] = (byte)(color.R * a / 255);
+                row[x * 4 + 3] = (byte)a;
+            }
+            using (var stream = mask.PixelBuffer.AsStream())
+                for (int y = 0; y < mask.PixelHeight; y++) stream.Write(row);
+            Set(image, Image.SourceProperty, mask);
+            if (VisualTreeHelper.GetParent(image) is not Panel panel) return;
+            foreach (var link in panel.Children.OfType<TextBlock>().SelectMany(text => text.Inlines.OfType<Hyperlink>()))
+                Set(link, TextElement.ForegroundProperty, new SolidColorBrush(Rgb(145, 190, 255)));
         }
 
         private static bool Light(Brush? brush) => brush is SolidColorBrush { Color: { A: >= 160, R: >= 235, G: >= 235, B: >= 235 } };
