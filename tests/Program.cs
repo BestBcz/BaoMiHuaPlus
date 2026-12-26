@@ -58,6 +58,8 @@ internal static partial class Program
         SmartSkipPatches.Install(harmony);
         CachePathPatches.Install(harmony);
         PosterWallPatches.Install(harmony);
+        PosterBadgePatches.Install(harmony);
+        PosterLayoutPatches.Install(harmony);
         ActorFilmographyPatches.Install(harmony);
         ThemeSurfacePatches.Install(harmony);
         SettingsUiPatches.Install(harmony);
@@ -76,6 +78,10 @@ internal static partial class Program
         SkipLearningTests();
         SkipHistoryTests();
         ManualSeekCaptureTests();
+        PosterBadgeTests();
+        PosterLayoutTests();
+        LibraryAnalysisTests();
+        await LibraryCatalogTests();
         TestPosterHandlers();
         await TestUpdateCheckRecovery();
         await TestUpdater();

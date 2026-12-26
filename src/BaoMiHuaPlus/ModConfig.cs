@@ -62,6 +62,9 @@ public sealed class ModConfig
     public bool ShowBufferBarOnSeekBar { get; set; } = true;
     public bool AutoShowStatsHud { get; set; } = false;
     public bool FixPosterWall { get; set; } = true;
+    public PosterWallSettings PosterWall { get; set; } = new();
+    [JsonInclude]
+    internal Dictionary<string, LibraryFavorite> LibraryFavorites { get; private set; } = new();
     public bool EnableActorFilmography { get; set; } = true;
     public string TmdbApiKey { get; set; } = string.Empty;
     public bool AutoCheckUpdates { get; set; } = true;
@@ -158,6 +161,11 @@ public sealed class ModConfig
         MaxBufferSeconds = Math.Clamp(MaxBufferSeconds, Math.Max(30, ResumeBufferSeconds), 1800);
         SmartSkip ??= new();
         SmartSkip.Sanitize();
+        PosterWall ??= new();
+        PosterWall.Sanitize();
+        LibraryFavorites ??= new();
+        foreach (var (key, mark) in LibraryFavorites.ToArray())
+            if (!LibraryCatalog.ValidKey(key) || mark is not { IsValid: true }) LibraryFavorites.Remove(key);
         CacheDirectory ??= string.Empty;
         TmdbApiKey ??= string.Empty;
         UpdateMirrorPrefix = (UpdateMirrorPrefix ?? string.Empty).Trim();
@@ -170,6 +178,29 @@ public sealed class ModConfig
     public void Save() => TrySave();
 
     internal bool TrySave() => WriteConfig(overwrite: true);
+
+    internal LibraryFavorite? Favorite(string key)
+    {
+        lock (_lock) return LibraryFavorites.GetValueOrDefault(key);
+    }
+
+    internal bool TrySetFavorite(string key, LibraryFavorite? value)
+    {
+        if (!LibraryCatalog.ValidKey(key) || value is { IsValid: false }) return false;
+        lock (_lock)
+        {
+            var previous = LibraryFavorites.GetValueOrDefault(key);
+            void Set(LibraryFavorite? mark)
+            {
+                if (mark == null) LibraryFavorites.Remove(key);
+                else LibraryFavorites[key] = mark;
+            }
+            Set(value);
+            if (TrySave()) return true;
+            Set(previous);
+            return false;
+        }
+    }
 
     internal bool TrySaveSkipRule(string key, SkipRule? rule)
     {

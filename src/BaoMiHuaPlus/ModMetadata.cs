@@ -36,7 +36,7 @@ public static class ModMetadata
             }
         }
         catch { }
-        return "1.4.1";
+        return "1.6.0";
     }
 
     public static (string ShortVersion, string FullVersion) GetBaoMiHuaVersion()
