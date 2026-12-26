@@ -68,6 +68,9 @@ internal static partial class Program
 
     private static async Task RunTests()
     {
+        TestConfigRecovery();
+        TestPosterHandlers();
+        await TestUpdateCheckRecovery();
         await TestUpdater();
         await TestThemes();
         TestPolicy();

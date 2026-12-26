@@ -747,7 +747,7 @@ public static class PosterWallPatches
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
                     lastReason = ShortExceptionTag(ex);
-                    ModLog.Warn($"[PosterFix] {ex.GetType().Name} ({mode}, try {attempt}/{maxAttempts}) for {TruncateUrl(uri.AbsoluteUri)}: {ex.Message}");
+                    ModLog.Warn($"[PosterFix] {lastReason} ({mode}, try {attempt}/{maxAttempts}) for {uri.Host}");
                 }
             }
 
@@ -762,23 +762,7 @@ public static class PosterWallPatches
 
     private static HttpClient CreatePosterHttpClient(bool useProxy)
     {
-        var handler = new SocketsHttpHandler
-        {
-            AutomaticDecompression = DecompressionMethods.All,
-            UseProxy = useProxy,
-            Proxy = useProxy ? HttpClient.DefaultProxy : null,
-            ConnectTimeout = TimeSpan.FromSeconds(8),
-            PooledConnectionLifetime = TimeSpan.FromMinutes(3),
-            MaxConnectionsPerServer = 8,
-            SslOptions = new System.Net.Security.SslClientAuthenticationOptions
-            {
-                RemoteCertificateValidationCallback = (_, _, _, _) => true
-            },
-            // IPv4-first connect callback for direct connections: avoids 15-20s IPv6 SYN blackholes on China home broadband
-            ConnectCallback = useProxy ? null : ConnectIpv4PreferredAsync
-        };
-
-        var client = new HttpClient(handler)
+        var client = new HttpClient(PosterHttp.CreateHandler(useProxy))
         {
             Timeout = Timeout.InfiniteTimeSpan
         };
@@ -791,39 +775,6 @@ public static class PosterWallPatches
         client.DefaultRequestHeaders.TryAddWithoutValidation("Sec-Fetch-Mode", "no-cors");
         client.DefaultRequestHeaders.TryAddWithoutValidation("Sec-Fetch-Site", "cross-site");
         return client;
-    }
-
-    private static async ValueTask<Stream> ConnectIpv4PreferredAsync(SocketsHttpConnectionContext ctx, CancellationToken ct)
-    {
-        IPAddress[] addresses = await Dns.GetHostAddressesAsync(ctx.DnsEndPoint.Host, ct).ConfigureAwait(false);
-        // Put IPv4 first, IPv6 as fallback
-        var ordered = addresses
-            .OrderBy(a => a.AddressFamily == AddressFamily.InterNetwork ? 0 : 1)
-            .ToArray();
-
-        Exception? lastError = null;
-        foreach (var ip in ordered)
-        {
-            var socket = new Socket(ip.AddressFamily, SocketType.Stream, ProtocolType.Tcp)
-            {
-                NoDelay = true
-            };
-            try
-            {
-                using var perIpCts = CancellationTokenSource.CreateLinkedTokenSource(ct);
-                perIpCts.CancelAfter(TimeSpan.FromSeconds(5));
-                await socket.ConnectAsync(ip, ctx.DnsEndPoint.Port, perIpCts.Token).ConfigureAwait(false);
-                return new NetworkStream(socket, ownsSocket: true);
-            }
-            catch (Exception ex)
-            {
-                socket.Dispose();
-                lastError = ex;
-                if (ct.IsCancellationRequested) throw;
-            }
-        }
-
-        throw lastError ?? new SocketException((int)SocketError.HostNotFound);
     }
 
     private static bool HasActiveSystemProxy(Uri uri)
@@ -856,7 +807,9 @@ public static class PosterWallPatches
                     _ => $"网络错误({se.SocketErrorCode})"
                 };
             }
-            if (cur is System.Security.Authentication.AuthenticationException) return "SSL握手失败";
+            if (cur is HttpRequestException { HttpRequestError: HttpRequestError.SecureConnectionError }
+                or System.Security.Authentication.AuthenticationException)
+                return "TLS 握手失败，请检查证书和系统时间";
         }
         if (ex is TaskCanceledException or OperationCanceledException) return "连接超时";
         return ex.GetType().Name;
