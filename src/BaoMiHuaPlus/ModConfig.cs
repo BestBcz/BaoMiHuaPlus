@@ -53,6 +53,7 @@ public sealed class ModConfig
     [JsonIgnore]
     internal BufferPolicy Buffer => BufferPolicy.Resolve(PlaybackPreset, MinBufferSeconds, ResumeBufferSeconds, MaxBufferSeconds);
     public bool FastSeekMode { get; set; } = true;
+    public SmartSkipSettings SmartSkip { get; set; } = new();
     // Keep the old boolean readable by v1.2.0, independent of property order in existing JSON.
     public bool EnableBaiduStreamPool { get; set; }
     public PoolMode? BaiduStreamPoolMode { get; set; }
@@ -155,6 +156,8 @@ public sealed class ModConfig
         MinBufferSeconds = Math.Clamp(MinBufferSeconds, 1, 30);
         ResumeBufferSeconds = Math.Clamp(ResumeBufferSeconds, MinBufferSeconds, 60);
         MaxBufferSeconds = Math.Clamp(MaxBufferSeconds, Math.Max(30, ResumeBufferSeconds), 1800);
+        SmartSkip ??= new();
+        SmartSkip.Sanitize();
         CacheDirectory ??= string.Empty;
         TmdbApiKey ??= string.Empty;
         UpdateMirrorPrefix = (UpdateMirrorPrefix ?? string.Empty).Trim();
@@ -167,6 +170,11 @@ public sealed class ModConfig
     public void Save() => TrySave();
 
     internal bool TrySave() => WriteConfig(overwrite: true);
+
+    internal bool TrySaveSkipRule(string key, SkipRule? rule)
+    {
+        lock (_lock) return SmartSkip.TrySaveRule(key, rule, TrySave);
+    }
 
     private bool WriteConfig(bool overwrite)
     {
