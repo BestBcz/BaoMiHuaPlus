@@ -1120,6 +1120,8 @@ public static class SettingsUiPatches
         // ============================================================
         // 6. Actor index & optional TMDB API Key
         // ============================================================
+        body.Children.Add(PosterWallPanel.Create(page, SaveSettings));
+        body.Children.Add(MakeDivider(dividerBrush));
         var actorSection = new StackPanel { Spacing = 8 };
         var (idxTotal, idxCrew) = ActorIndexService.GetIndexStats();
         var idxStatus = new TextBlock
