@@ -1,0 +1,189 @@
+using System.ComponentModel;
+using System.Runtime.CompilerServices;
+using BaoMiHuaPlus.Services;
+using Filmly.Controls;
+using Filmly.Helpers;
+using HarmonyLib;
+using Microsoft.UI.Dispatching;
+using Microsoft.UI.Text;
+using Microsoft.UI.Xaml;
+using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Media;
+using Windows.UI;
+
+namespace BaoMiHuaPlus.Patches;
+
+internal static class PosterBadgePatches
+{
+    private static readonly ConditionalWeakTable<UserControl, Card> Live = new();
+
+    internal static void Install(Harmony harmony)
+    {
+        foreach (var type in new[] { typeof(FilmGridViewItem), typeof(MediaGridViewItem) })
+            PatchGroup.Install(harmony, typeof(PosterBadgePatches), "poster_badge_" + type.Name,
+                "海报角标 " + type.Name, group =>
+                {
+                    group.Add(AccessTools.Constructor(type, Type.EmptyTypes), postfix: nameof(AfterCreate));
+                });
+    }
+
+    internal static void Refresh()
+    {
+        foreach (var pair in Live) pair.Value.Schedule();
+    }
+
+    private static void AfterCreate(UserControl __instance)
+    {
+        try
+        {
+            // The WinRT delegates must not retain a recycled control via its Card.
+            __instance.Loaded += static (sender, _) =>
+            {
+                if (sender is not UserControl view) return;
+                Live.GetValue(view, static control => new Card(control)).Bind();
+            };
+            __instance.Unloaded += static (sender, _) =>
+            {
+                if (sender is not UserControl view || !Live.TryGetValue(view, out var card)) return;
+                Live.Remove(view);
+                card.Reset();
+            };
+            __instance.DataContextChanged += static (sender, _) =>
+            {
+                if (sender is UserControl view && Live.TryGetValue(view, out var card)) card.Bind();
+            };
+            // Nested Base_File_Info can change in place without a notification.
+            __instance.PointerEntered += static (sender, _) =>
+            {
+                if (sender is UserControl view && Live.TryGetValue(view, out var card)) card.Schedule();
+            };
+        }
+        catch (Exception ex) { ModLog.Warn($"Poster badge unavailable ({ex.GetType().Name})"); }
+    }
+
+    // TVSeriesImageFileInfo inherits FilmImageFileInfo. A file linked to a series
+    // does not tell us how much of the series has been watched.
+    private static bool SingleFile(ImageFileInfo item) => item switch
+    {
+        TVSeriesImageFileInfo => false,
+        FilmImageFileInfo => true,
+        RecentPlayImageFileInfo recent => recent.MediaType == EmMediaType.EmMediaType_FILM ||
+            (recent.MediaType == EmMediaType.EmMediaType_TVEPISODE && recent.EpisodeIndex > 0),
+        EmbyImageFileInfo emby => emby.MediaType == EmMediaType.EmMediaType_FILM,
+        JellyfinImageFileInfo jelly => jelly.MediaType == EmMediaType.EmMediaType_FILM,
+        FnosImageFileInfo fnos => fnos.MediaType == EmMediaType.EmMediaType_FILM,
+        UgreenImageFileInfo ugreen => ugreen.MediaType == EmMediaType.EmMediaType_FILM,
+        ZspaceImageFileInfo zspace => zspace.MediaType == EmMediaType.EmMediaType_FILM,
+        _ => false
+    };
+
+    private sealed class Card(UserControl view)
+    {
+        private readonly DispatcherQueue _dispatcher = view.DispatcherQueue;
+        private ImageFileInfo? _item;
+        private Grid? _root;
+        private Border? _badge;
+        private ToolTip? _tip;
+        private int _queued;
+
+        internal void Bind()
+        {
+            Reset();
+            try
+            {
+                _item = view.DataContext as ImageFileInfo;
+                if (_item == null) return;
+                _item.PropertyChanged += OnChanged;
+                Schedule();
+            }
+            catch (Exception ex) { ModLog.Warn($"Poster binding unavailable ({ex.GetType().Name})"); }
+        }
+
+        internal void Reset()
+        {
+            if (_item != null) _item.PropertyChanged -= OnChanged;
+            _item = null;
+            Clear();
+        }
+
+        private void OnChanged(object? sender, PropertyChangedEventArgs args) => Schedule();
+
+        internal void Schedule()
+        {
+            if (Interlocked.Exchange(ref _queued, 1) != 0) return;
+            if (!_dispatcher.TryEnqueue(DispatcherQueuePriority.Low, Render))
+                Interlocked.Exchange(ref _queued, 0);
+        }
+
+        private void Clear()
+        {
+            try
+            {
+                if (_root != null && _badge != null) _root.Children.Remove(_badge);
+                if (_tip != null && ReferenceEquals(view.ReadLocalValue(ToolTipService.ToolTipProperty), _tip))
+                    view.ClearValue(ToolTipService.ToolTipProperty);
+            }
+            catch (Exception ex) { ModLog.Warn($"Poster cleanup skipped ({ex.GetType().Name})"); }
+            _tip = null;
+            _root = null;
+            _badge = null;
+        }
+
+        private void Render()
+        {
+            Interlocked.Exchange(ref _queued, 0);
+            try
+            {
+                // Resolve the current data again after dispatch. A recycled slot
+                // must not display the previous film's progress or tooltip.
+                if (_item == null || !view.IsLoaded || !ReferenceEquals(_item, view.DataContext)) return;
+                var settings = ModConfig.Current.PosterWall;
+                var file = _item.Base_File_Info;
+                bool single = SingleFile(_item);
+                string quality = settings.ShowQuality ? PosterFacts.Quality(file) : "";
+                string progress = settings.ShowProgress && single ? PosterFacts.Progress(file) : "";
+                string details = settings.ShowFileInfo ? PosterFacts.Describe(file) : "";
+                if (details.Length > 0 && !single) details = "关联文件 · " + details;
+                if (quality.Length > 0 && !single) quality = "文件 " + quality;
+                string text = quality.Length == 0 ? progress : progress.Length > 0 ? $"{quality}\n{progress}" : quality;
+                if (text == ((_badge?.Child as TextBlock)?.Text ?? "") &&
+                    details == (_tip?.Content as string ?? "")) return;
+
+                Clear();
+                // Preserve any tooltip or binding supplied by the host.
+                if (details.Length > 0 && view.ReadLocalValue(ToolTipService.ToolTipProperty) == DependencyProperty.UnsetValue &&
+                    ToolTipService.GetToolTip(view) == null)
+                {
+                    _tip = new ToolTip { Content = details };
+                    ToolTipService.SetToolTip(view, _tip);
+                }
+                if (text.Length == 0) return;
+                _root = view.Content as Grid ?? (view.Content as Border)?.Child as Grid;
+                if (_root == null) return;
+                _badge = new Border
+                {
+                    IsHitTestVisible = false,
+                    HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top,
+                    Margin = new Thickness(6), Padding = new Thickness(6, 3, 6, 3),
+                    Background = new SolidColorBrush(Color.FromArgb(218, 16, 23, 32)),
+                    CornerRadius = new CornerRadius(5),
+                    Child = new TextBlock
+                    {
+                        Text = text, FontSize = 11, FontWeight = FontWeights.SemiBold,
+                        TextAlignment = TextAlignment.Center,
+                        Foreground = new SolidColorBrush(Color.FromArgb(255, 247, 250, 255))
+                    }
+                };
+                Grid.SetRowSpan(_badge, Math.Max(1, _root.RowDefinitions.Count));
+                Grid.SetColumnSpan(_badge, Math.Max(1, _root.ColumnDefinitions.Count));
+                Canvas.SetZIndex(_badge, 20);
+                _root.Children.Add(_badge);
+            }
+            catch (Exception ex)
+            {
+                Clear();
+                ModLog.Warn($"Poster badge skipped ({ex.GetType().Name})");
+            }
+        }
+    }
+}

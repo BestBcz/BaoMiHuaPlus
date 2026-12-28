@@ -2,6 +2,7 @@ using System.Collections.Concurrent;
 using System.Net.Http;
 using System.Net.Http.Headers;
 using System.Text.Json;
+using System.Text.Json.Serialization;
 using Filmly.Helpers;
 
 namespace BaoMiHuaPlus.Services;
@@ -39,6 +40,19 @@ public sealed class IndexedMedia
     public string Vote { get; set; } = string.Empty;
     public List<IndexedCrew> Crew { get; set; } = new();
     public long UpdatedUnix { get; set; }
+    [JsonInclude] internal LibraryAnalysis? Analysis { get; set; }
+    [JsonInclude] internal long CheckedAt { get; set; }
+    [JsonInclude] internal bool Partial { get; set; }
+
+    internal void SetAnalysis(LibraryAnalysis analysis, bool partial, IndexedMedia? previous)
+    {
+        // Never replace a complete scan with a partial page, even after repeated opens.
+        partial |= analysis.FileCount == 0;
+        bool keep = partial && previous is { Partial: false, Analysis: not null };
+        Analysis = keep ? previous!.Analysis : analysis;
+        CheckedAt = keep ? previous!.CheckedAt : DateTimeOffset.UtcNow.ToUnixTimeSeconds();
+        Partial = partial && !keep;
+    }
 }
 
 public sealed class ActorIndexStore
@@ -137,10 +151,22 @@ public static class ActorIndexService
         }
     }
 
+    internal static LibraryEntry[] LibrarySnapshot()
+    {
+        var store = GetStore();
+        lock (StoreLock)
+        {
+            return store.Media.Values.Where(m => m != null && LibraryCatalog.ValidKey($"{m.MediaType}:{m.TmdbId}"))
+                .Select(m => new LibraryEntry(m.MediaType, m.TmdbId, m.Title, m.Year, m.PosterUrl, m.Vote,
+                    m.Analysis, m.CheckedAt, m.Partial)).ToArray();
+        }
+    }
+
     public static void IndexMovieDetail(NtHelperRecord.Movies_Detail_RES.Data? data, string? fallbackPoster = null)
     {
         if (data == null || string.IsNullOrWhiteSpace(data.tmdb_id)) return;
         var key = $"2:{data.tmdb_id}";
+        var analysis = LibraryAnalysis.ForMovie(data);
         var store = GetStore();
         lock (StoreLock)
         {
@@ -166,6 +192,7 @@ public static class ActorIndexService
                         Avatar = c.avatar ?? string.Empty
                     }).ToList()
             };
+            item.SetAnalysis(analysis, data.files == null || !data.files.All(LibraryAnalysis.Identified), existing);
             store.Media[key] = item;
             MarkDirty();
         }
@@ -174,6 +201,13 @@ public static class ActorIndexService
     public static void IndexTVSeriesDetail(NtHelperRecord.TVSeries_Detail_RES.Data? data, string? fallbackPoster = null)
     {
         if (data == null || string.IsNullOrWhiteSpace(data.tmdb_id)) return;
+        IndexSeries(data, fallbackPoster, LibraryAnalysis.ForSeries(data),
+            data.seasons is not { Count: > 0 } || LibraryCatalog.PendingSeasons(data).Length > 0);
+    }
+
+    private static void IndexSeries(NtHelperRecord.TVSeries_Detail_RES.Data data, string? fallbackPoster,
+        LibraryAnalysis analysis, bool partial)
+    {
         var key = $"3:{data.tmdb_id}";
         var crewDict = new Dictionary<string, IndexedCrew>(StringComparer.OrdinalIgnoreCase);
 
@@ -227,6 +261,7 @@ public static class ActorIndexService
                 UpdatedUnix = DateTimeOffset.UtcNow.ToUnixTimeSeconds(),
                 Crew = crewDict.Values.ToList()
             };
+            item.SetAnalysis(analysis, partial, existing);
             store.Media[key] = item;
             MarkDirty();
         }
@@ -324,7 +359,8 @@ public static class ActorIndexService
             .ToList();
     }
 
-    public static async Task<(int totalInLibrary, int newlyIndexed)> ScanLibraryAsync(Action<string>? onProgress = null, CancellationToken ct = default)
+    public static async Task<(int totalInLibrary, int newlyIndexed)> ScanLibraryAsync(Action<string>? onProgress = null,
+        CancellationToken ct = default, bool refreshLibrary = false)
     {
         if (Interlocked.CompareExchange(ref _isScanning, 1, 0) != 0)
         {
@@ -335,6 +371,7 @@ public static class ActorIndexService
         ScanContext.Value = true;
         int totalDiscovered = 0;
         int newlyIndexed = 0;
+        int incomplete = 0;
 
         try
         {
@@ -354,7 +391,7 @@ public static class ActorIndexService
                         string aid = a.album_id ?? string.Empty;
                         if (at == "media" || aid is "movie" or "tv" or "tv_series" or "anime" or "documentary" or "tv_show")
                         {
-                            targets.Add((aid, aid, at));
+                            targets.Add((string.IsNullOrWhiteSpace(a.album_name) ? aid : a.album_name, aid, at));
                         }
                     }
                 }
@@ -366,6 +403,7 @@ public static class ActorIndexService
 
             if (targets.Count == 0)
             {
+                incomplete++;
                 targets.Add(("movie", "movie", "media"));
                 targets.Add(("tv", "tv", "media"));
                 targets.Add(("anime", "anime", "media"));
@@ -375,10 +413,11 @@ public static class ActorIndexService
 
             var discovered = new Dictionary<string, (int mediaType, string tmdbId, string title, string poster, string year, string vote)>(StringComparer.Ordinal);
 
-            foreach (var (albumName, albumId, albumType) in targets)
+            foreach (var (albumName, albumId, albumType) in targets.Distinct())
             {
                 if (ct.IsCancellationRequested) break;
-                for (int page = 1; page <= 20; page++)
+                var pages = new HashSet<string>(StringComparer.Ordinal);
+                for (int page = 1; ; page++)
                 {
                     if (ct.IsCancellationRequested) break;
                     NtHelperRecord.Albums_RES? res = null;
@@ -386,10 +425,14 @@ public static class ActorIndexService
                     {
                         res = await NtHelper.Query_Albums(albumName, albumId, albumType, page, 50).ConfigureAwait(false);
                     }
-                    catch { break; }
+                    catch { incomplete++; break; }
 
                     var list = res?.data?.list;
-                    if (list == null || list.Count == 0) break;
+                    if (list == null) { incomplete++; break; }
+                    if (list.Count == 0) break;
+                    // Some providers repeat a page instead of returning an empty final page.
+                    string signature = string.Join("|", list.Select(i => $"{i?.type}:{i?.media_type}:{i?.tmdb_id}"));
+                    if (!pages.Add(signature)) { incomplete++; break; }
 
                     foreach (var item in list)
                     {
@@ -407,6 +450,8 @@ public static class ActorIndexService
 
                     onProgress?.Invoke($"正在发现媒体库影片：已找到 {discovered.Count} 部...");
                     if (list.Count < 50) break;
+                    if (res!.data!.count > 50 && (long)page * 50 >= res.data.count) break;
+                    if (res.data.count <= 50 && page >= 20) { incomplete++; break; }
                 }
             }
 
@@ -426,7 +471,7 @@ public static class ActorIndexService
                             existing.PosterUrl = kv.Value.poster;
                             MarkDirty();
                         }
-                        if (existing.Crew == null || existing.Crew.Count == 0)
+                        if (refreshLibrary || existing.Crew == null || existing.Crew.Count == 0)
                             toFetch.Add(kv.Value);
                     }
                     else
@@ -459,39 +504,54 @@ public static class ActorIndexService
                     if (item.mediaType == 2)
                     {
                         var detail = await NtHelper.Query_MoviesDetails(item.tmdbId).ConfigureAwait(false);
-                        if (detail?.data != null)
+                        if (detail?.data?.tmdb_id == item.tmdbId)
                         {
                             IndexMovieDetail(detail.data, item.poster);
                             Interlocked.Increment(ref newlyIndexed);
                         }
+                        else Interlocked.Increment(ref incomplete);
                     }
                     else if (item.mediaType == 3)
                     {
                         var detail = await NtHelper.Query_TVSeriesDetails(item.tmdbId).ConfigureAwait(false);
-                        if (detail?.data != null)
+                        if (detail?.data?.tmdb_id == item.tmdbId)
                         {
-                            IndexTVSeriesDetail(detail.data, item.poster);
+                            if (refreshLibrary)
+                            {
+                                var result = await LibraryCatalog.InspectSeriesAsync(detail.data, async (id, season) =>
+                                {
+                                    await Task.Delay(120, ct).ConfigureAwait(false);
+                                    return await NtHelper.Query_TVSeriesSeasonEpisodeList(id, season).ConfigureAwait(false);
+                                }, ct).ConfigureAwait(false);
+                                IndexSeries(detail.data, item.poster, result.Analysis, result.Partial);
+                                if (result.Partial) Interlocked.Increment(ref incomplete);
+                            }
+                            else IndexTVSeriesDetail(detail.data, item.poster);
                             Interlocked.Increment(ref newlyIndexed);
                         }
+                        else Interlocked.Increment(ref incomplete);
                     }
                     await Task.Delay(120, ct).ConfigureAwait(false);
                 }
-                catch (OperationCanceledException) { }
+                catch (OperationCanceledException) when (ct.IsCancellationRequested) { }
                 catch (Exception ex)
                 {
+                    Interlocked.Increment(ref incomplete);
                     ModLog.Warn($"ScanLibraryAsync: detail fetch failed for {item.mediaType}:{item.tmdbId}: {ex.Message}");
                 }
                 finally
                 {
                     int cur = Interlocked.Increment(ref done);
                     sem.Release();
-                    onProgress?.Invoke($"正在建立演员索引：{cur} / {toFetch.Count}（共 {totalDiscovered} 部影片）...");
+                    onProgress?.Invoke(refreshLibrary ? $"检查作品 {cur} / {toFetch.Count}" :
+                        $"正在建立演员索引：{cur} / {toFetch.Count}（共 {totalDiscovered} 部影片）...");
                 }
             }).ToList();
 
             await Task.WhenAll(tasks).ConfigureAwait(false);
             ct.ThrowIfCancellationRequested();
-            onProgress?.Invoke($"索引完成：库中共 {totalDiscovered} 部影片，本次新增 {newlyIndexed} 部演职员信息。");
+            string warning = incomplete > 0 ? " 部分目录或详情未完整返回。" : "";
+            onProgress?.Invoke($"本次发现 {totalDiscovered} 部，更新 {newlyIndexed} 部详情。{warning}");
         }
         catch (OperationCanceledException) when (ct.IsCancellationRequested)
         {

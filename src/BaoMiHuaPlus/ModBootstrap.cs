@@ -66,6 +66,8 @@ public static class ModBootstrap
             Install("preparation", () => PreparationPatches.Install(HarmonyInstance));
             Install("smart_skip", () => SmartSkipPatches.Install(HarmonyInstance));
             Install("poster_wall", () => PosterWallPatches.Install(HarmonyInstance));
+            Install("poster_badges", () => PosterBadgePatches.Install(HarmonyInstance));
+            Install("poster_layout", () => PosterLayoutPatches.Install(HarmonyInstance));
             Install("actor_index", () => ActorFilmographyPatches.Install(HarmonyInstance));
             Install("theme_surfaces", () => ThemeSurfacePatches.Install(HarmonyInstance));
             Install("settings_ui", () => SettingsUiPatches.Install(HarmonyInstance));
