@@ -187,7 +187,6 @@ public static class SettingsUiPatches
         };
         headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        headerGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var headerIcon = new FontIcon
         {
@@ -243,9 +242,11 @@ public static class SettingsUiPatches
             Padding = new Thickness(7, 1, 7, 2),
             VerticalAlignment = VerticalAlignment.Center,
             Visibility = Visibility.Collapsed,
+            HorizontalAlignment = HorizontalAlignment.Left,
             Child = headerBadgeText
         };
-        titleRow.Children.Add(headerBadge);
+        headerMid.Children.Add(titleRow);
+        headerMid.Children.Add(headerBadge);
 
         var headerSummaryText = new TextBlock
         {
@@ -255,28 +256,14 @@ public static class SettingsUiPatches
         };
         headerSummaryText.Opacity = 0.78;
 
-        headerMid.Children.Add(titleRow);
         headerMid.Children.Add(headerSummaryText);
         Grid.SetColumn(headerMid, 1);
         headerGrid.Children.Add(headerMid);
 
-        var expandHintText = new TextBlock
-        {
-            Text = "展开设置",
-            FontSize = 12,
-            VerticalAlignment = VerticalAlignment.Center,
-            Margin = new Thickness(8, 0, 2, 0)
-        };
-        expandHintText.Opacity = 0.78;
-        Grid.SetColumn(expandHintText, 2);
-        headerGrid.Children.Add(expandHintText);
-
         expander.Header = headerGrid;
-        expander.Expanding += (_, _) => expandHintText.Text = "收起";
-        expander.Collapsed += (_, _) => expandHintText.Text = "展开设置";
 
         // --- Expander Body ---
-        var body = new StackPanel { Spacing = 14, HorizontalAlignment = HorizontalAlignment.Stretch };
+        var body = new StackPanel { Spacing = 8, HorizontalAlignment = HorizontalAlignment.Stretch };
 
         var configWarning = new InfoBar
         {
@@ -306,7 +293,7 @@ public static class SettingsUiPatches
         try
         {
             body.Children.Add(ThemeUiHelper.CreateSelector(page.ViewModel, App.GetService<IThemeSelectorService>()));
-            body.Children.Add(MakeDivider(dividerBrush));
+
             PatchHealthTracker.Record("theme", "外观主题", true);
         }
         catch (Exception ex)
@@ -317,9 +304,7 @@ public static class SettingsUiPatches
         void RefreshHeaderSummary()
         {
             var snap = UpdateService.CurrentSnapshot;
-            string dirLabel = string.IsNullOrEmpty(cfg.CacheDirectory) ? "默认" : "自定义";
-            string poolLabel = "流池" + BufferPolicy.PoolNames[(int)cfg.Pool];
-            headerSummaryText.Text = $"缓存目录：{dirLabel} · 预缓冲 {cfg.Buffer.Max}s · {poolLabel} · {snap.PatchSummary}";
+            headerSummaryText.Text = $"播放策略 · {BufferPolicy.Names[(int)cfg.PlaybackPreset]} · {snap.PatchSummary}";
 
             if (!string.IsNullOrEmpty(snap.PendingStagedVersion))
             {
@@ -350,17 +335,6 @@ public static class SettingsUiPatches
         // ============================================================
         var updateSection = new StackPanel { Spacing = 10 };
 
-        var verRow = new Grid { ColumnSpacing = 12 };
-        verRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        verRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-
-        var verLeft = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
-        var verTitleText = new TextBlock
-        {
-            Text = "版本与自动更新",
-            FontSize = 14,
-            FontWeight = FontWeights.Medium
-        };
         var verMetaText = new TextBlock
         {
             FontSize = 12,
@@ -368,20 +342,17 @@ public static class SettingsUiPatches
         };
         verMetaText.Opacity = 0.78;
 
-        verLeft.Children.Add(verTitleText);
-        verLeft.Children.Add(verMetaText);
-        Grid.SetColumn(verLeft, 0);
-        verRow.Children.Add(verLeft);
-
-        var verButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
+        var quickActions = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         var btnCheckUpdate = new Button { Content = "检查更新" };
         var btnOpenRepo = new Button { Content = "打开发布页" };
         btnOpenRepo.Click += (_, _) => UpdateService.OpenReleasePage(UpdateService.CurrentSnapshot.Latest?.ReleaseUrl);
-        verButtons.Children.Add(btnCheckUpdate);
-        verButtons.Children.Add(btnOpenRepo);
-        Grid.SetColumn(verButtons, 1);
-        verRow.Children.Add(verButtons);
-        updateSection.Children.Add(verRow);
+        var openLibrary = new Button { Content = "打开媒体库" };
+        openLibrary.Click += async (_, _) => await LibraryDialog.ShowAsync(page);
+        quickActions.Children.Add(openLibrary);
+        quickActions.Children.Add(btnCheckUpdate);
+        body.Children.Add(quickActions);
+        updateSection.Children.Add(verMetaText);
+        updateSection.Children.Add(btnOpenRepo);
 
         // Dynamic update status callout (hidden unless actionable / message)
         var updateStatusInfoBar = new InfoBar
@@ -401,7 +372,7 @@ public static class SettingsUiPatches
         };
         var updateActionRow = new StackPanel
         {
-            Orientation = Orientation.Horizontal,
+            Orientation = Orientation.Vertical,
             Spacing = 8,
             Margin = new Thickness(0, 0, 0, 10),
             Visibility = Visibility.Collapsed
@@ -420,7 +391,7 @@ public static class SettingsUiPatches
         updateBarBody.Children.Add(updateProgressBar);
         updateBarBody.Children.Add(updateActionRow);
         updateStatusInfoBar.Content = updateBarBody;
-        updateSection.Children.Add(updateStatusInfoBar);
+        body.Children.Add(updateStatusInfoBar);
 
         bool updateBusy = false;
 
@@ -620,16 +591,15 @@ public static class SettingsUiPatches
 
         updateSection.Children.Add(MakeToggleRow(
             "启动时后台自动检查更新",
-            "每 12 小时静默检查一次不卡启动；检测到爆米花客户端升级或补丁异常时会立即检查。",
+            "通常每 12 小时检查一次。客户端升级或补丁异常时会提前检查。",
             cfg.AutoCheckUpdates,
             v => { cfg.AutoCheckUpdates = v; SaveSettings(); }));
 
-        var mirrorRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         var mirrorBox = new TextBox
         {
-            PlaceholderText = "可选：GitHub 下载镜像前缀（如 https://gh-proxy.com/，留空直连）",
+            Header = "GitHub 下载镜像（可选）", PlaceholderText = "留空直连",
             Text = cfg.UpdateMirrorPrefix,
-            Width = 380
+            HorizontalAlignment = HorizontalAlignment.Stretch
         };
         var mirrorSaveBtn = new Button { Content = "保存镜像" };
         mirrorBox.TextChanged += (_, _) =>
@@ -649,24 +619,17 @@ public static class SettingsUiPatches
             mirrorBox.Text = cfg.UpdateMirrorPrefix;
             mirrorSaveBtn.Content = string.IsNullOrEmpty(cfg.UpdateMirrorPrefix) ? "已恢复直连" : "已保存";
         };
-        mirrorRow.Children.Add(mirrorBox);
-        mirrorRow.Children.Add(mirrorSaveBtn);
-        updateSection.Children.Add(mirrorRow);
-
-        body.Children.Add(updateSection);
-        body.Children.Add(MakeDivider(dividerBrush));
+        updateSection.Children.Add(ActionField(mirrorBox, mirrorSaveBtn));
 
         // ============================================================
         // 2. Official Shortcut Takeover (Scheme A)
         // ============================================================
-        var shortcutRow = new Grid { ColumnSpacing = 12 };
-        shortcutRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        shortcutRow.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        var shortcutRow = new StackPanel { Spacing = 8 };
 
         var shortcutLeft = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
         shortcutLeft.Children.Add(new TextBlock
         {
-            Text = "官方快捷方式无感启动（桌面 / 开始菜单 / 任务栏）",
+            Text = "官方快捷方式",
             FontSize = 14,
             FontWeight = FontWeights.Medium
         });
@@ -677,7 +640,6 @@ public static class SettingsUiPatches
         };
         shortcutDesc.Opacity = 0.78;
         shortcutLeft.Children.Add(shortcutDesc);
-        Grid.SetColumn(shortcutLeft, 0);
         shortcutRow.Children.Add(shortcutLeft);
 
         var shortcutBtnPanel = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
@@ -685,7 +647,6 @@ public static class SettingsUiPatches
         var btnShortcutUninstall = new Button { Content = "恢复原版" };
         shortcutBtnPanel.Children.Add(btnShortcutInstall);
         shortcutBtnPanel.Children.Add(btnShortcutUninstall);
-        Grid.SetColumn(shortcutBtnPanel, 1);
         shortcutRow.Children.Add(shortcutBtnPanel);
 
         void RefreshShortcutStatus()
@@ -693,13 +654,13 @@ public static class SettingsUiPatches
             var (installed, count, summary) = ReadShortcutBackupStatus();
             if (installed)
             {
-                shortcutDesc.Text = $"已接管 {count} 个官方快捷方式（{summary}）。直接点原版爆米花图标即可自动加载插件，零修改安装目录。";
+                shortcutDesc.Text = $"已接管 {count} 个快捷方式（{summary}）。";
                 btnShortcutInstall.Content = "重新扫描接管";
                 btnShortcutUninstall.Visibility = Visibility.Visible;
             }
             else
             {
-                shortcutDesc.Text = "接管后可直接点击桌面/开始菜单/任务栏原有的「网易爆米花」图标自动带插件启动（保留原图标，随时一键还原）。";
+                shortcutDesc.Text = "用原有图标启动插件，可随时恢复。";
                 btnShortcutInstall.Content = "一键接管官方图标";
                 btnShortcutUninstall.Visibility = Visibility.Collapsed;
             }
@@ -742,19 +703,13 @@ public static class SettingsUiPatches
         btnShortcutInstall.Click += async (_, _) => await RunShortcutManagerAsync("Install");
         btnShortcutUninstall.Click += async (_, _) => await RunShortcutManagerAsync("Uninstall");
 
-        body.Children.Add(shortcutRow);
-        body.Children.Add(MakeDivider(dividerBrush));
+        updateSection.Children.Add(MakeDivider(dividerBrush));
+        updateSection.Children.Add(shortcutRow);
 
         // ============================================================
         // 3. Cache directory picker
         // ============================================================
         var dirSection = new StackPanel { Spacing = 8 };
-        dirSection.Children.Add(new TextBlock
-        {
-            Text = "缓存存储目录（播放临时缓存 + 海报图片缓存）",
-            FontSize = 14,
-            FontWeight = FontWeights.Medium
-        });
 
         var dirInfoText = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap };
         var diskUsageText = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap };
@@ -779,9 +734,6 @@ public static class SettingsUiPatches
             }
             catch (Exception ex) { ModLog.Error("Cache statistics failed", ex); }
         }
-        expander.Expanding += (_, _) => RefreshDirLabels();
-
-        var dirButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
 
         void ChangeCacheDirectory(string directory)
         {
@@ -796,7 +748,7 @@ public static class SettingsUiPatches
             CachePathPatches.ApplyAllCachePaths(rescanImgCache: true);
             RefreshDirLabels();
         }
-        var btnChoose = new Button { Content = "选择文件夹..." };
+        var btnChoose = new Button { Content = "选择文件夹" };
         btnChoose.Click += (_, _) =>
         {
             nint hwnd = App.MainWindow != null ? WindowNative.GetWindowHandle(App.MainWindow) : IntPtr.Zero;
@@ -804,7 +756,7 @@ public static class SettingsUiPatches
             if (!string.IsNullOrEmpty(picked)) ChangeCacheDirectory(picked);
         };
 
-        var btnReset = new Button { Content = "恢复默认 (C 盘)" };
+        var btnReset = new Button { Content = "恢复默认" };
         btnReset.Click += (_, _) => ChangeCacheDirectory(string.Empty);
 
         var btnOpen = new Button { Content = "打开目录" };
@@ -847,18 +799,10 @@ public static class SettingsUiPatches
 
         var btnRetryPosters = new Button { Content = FormatRetryPosterBtn(PosterWallPatches.PendingFailedCount) };
 
-        dirButtons.Children.Add(btnChoose);
-        dirButtons.Children.Add(btnReset);
-        dirButtons.Children.Add(btnOpen);
-        dirButtons.Children.Add(btnClean);
-        dirButtons.Children.Add(btnScrubPosters);
-        dirButtons.Children.Add(btnRetryPosters);
-
         dirSection.Children.Add(dirInfoText);
         dirSection.Children.Add(diskUsageText);
-        dirSection.Children.Add(dirButtons);
-        body.Children.Add(dirSection);
-        body.Children.Add(MakeDivider(dividerBrush));
+        dirSection.Children.Add(Actions(btnChoose, btnOpen, btnReset));
+        dirSection.Children.Add(Actions(btnClean, btnScrubPosters));
 
         // ============================================================
         // 4. Playback Pre-Buffer Policy
@@ -870,19 +814,20 @@ public static class SettingsUiPatches
         var maxBufLabel = new TextBlock { FontSize = 14, FontWeight = FontWeights.Medium };
         var maxBufSlider = new Slider
         {
-            Minimum = 30, Maximum = 1800, StepFrequency = 30, Width = 360,
-            HorizontalAlignment = HorizontalAlignment.Left
+            Minimum = 30, Maximum = 1800, StepFrequency = 30, MaxWidth = 440,
+            HorizontalAlignment = HorizontalAlignment.Stretch
         };
-        var threshRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 16 };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(maxBufSlider, "最大提前缓冲秒数");
+        var threshRow = new Grid { ColumnSpacing = 8 };
         var minBox = new NumberBox
         {
-            Header = "缓冲不足暂停阈值（秒）", Minimum = 1, Maximum = 30,
-            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact, Width = 175
+            Header = "暂停阈值（秒）", Minimum = 1, Maximum = 30,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact, HorizontalAlignment = HorizontalAlignment.Stretch
         };
         var resumeBox = new NumberBox
         {
-            Header = "重新缓冲恢复阈值（秒）", Minimum = 1, Maximum = 60,
-            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact, Width = 175
+            Header = "恢复阈值（秒）", Minimum = 1, Maximum = 60,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Compact, HorizontalAlignment = HorizontalAlignment.Stretch
         };
         bool updatingPolicy = false;
         void RefreshPolicy()
@@ -893,7 +838,8 @@ public static class SettingsUiPatches
             resumeBox.Value = policy.Resume;
             maxBufSlider.Value = policy.Max;
             maxBufLabel.Text = FormatMaxBufLabel(policy.Max);
-            minBox.IsEnabled = resumeBox.IsEnabled = maxBufSlider.IsEnabled = cfg.PlaybackPreset == BufferPreset.Custom;
+            maxBufLabel.Visibility = maxBufSlider.Visibility = threshRow.Visibility =
+                cfg.PlaybackPreset == BufferPreset.Custom ? Visibility.Visible : Visibility.Collapsed;
             updatingPolicy = false;
             RefreshHeaderSummary();
         }
@@ -924,11 +870,14 @@ public static class SettingsUiPatches
         maxBufSlider.ValueChanged += (_, args) =>
             UpdateCustom(() => cfg.MaxBufferSeconds = (int)Math.Round(args.NewValue));
 
+        threshRow.ColumnDefinitions.Add(new ColumnDefinition());
+        threshRow.ColumnDefinitions.Add(new ColumnDefinition());
+        Grid.SetColumn(resumeBox, 1);
         threshRow.Children.Add(minBox);
         threshRow.Children.Add(resumeBox);
         var bufHint = new TextBlock
         {
-            Text = "策略在下次创建播放内核时生效。切回自定义可恢复之前的数值。F9 可查看已应用的参数和策略建议。",
+            Text = "下次创建播放内核时生效。按 F9 查看当前参数。",
             FontSize = 12, TextWrapping = TextWrapping.Wrap
         };
         bufHint.Opacity = 0.78;
@@ -937,8 +886,6 @@ public static class SettingsUiPatches
         bufSection.Children.Add(maxBufSlider);
         bufSection.Children.Add(threshRow);
         bufSection.Children.Add(bufHint);
-        body.Children.Add(bufSection);
-        body.Children.Add(MakeDivider(dividerBrush));
 
         // ============================================================
         // 5. Feature Toggles
@@ -954,9 +901,10 @@ public static class SettingsUiPatches
             Spacing = 4, Margin = skipOptions.Margin,
             Visibility = cfg.SmartSkip.Enabled || cfg.SmartSkip.HasHistory ? Visibility.Visible : Visibility.Collapsed
         };
-        body.Children.Add(MakeToggleRow(
+        var skipSection = new StackPanel { Spacing = 12 };
+        skipSection.Children.Add(MakeToggleRow(
             "智能跳过片头片尾",
-            "有时间标记时显示跳过按钮。可在播放页打开“片头片尾”编辑标记，规则保存在本机。",
+            "在播放页点「片头片尾」添加标记。",
             cfg.SmartSkip.Enabled, v =>
             {
                 cfg.SmartSkip.Enabled = v;
@@ -966,17 +914,17 @@ public static class SettingsUiPatches
             }));
         skipOptions.Children.Add(MakeToggleRow(
             "剧集自动跳过",
-            "正常播放进入片头或片尾时，倒计时 3 秒后跳过。可以取消倒计时，也可以在跳过后撤销。",
+            "倒计时 3 秒后跳过，可取消或撤销。",
             cfg.SmartSkip.AutoSeries, v => { cfg.SmartSkip.AutoSeries = v; SaveSettings(); }));
         skipOptions.Children.Add(MakeToggleRow(
             "电影片头提示",
-            "默认只提示电影片尾。开启后也提示片头，电影始终由你决定是否跳过。",
+            "电影默认只提示片尾，需手动跳过。",
             cfg.SmartSkip.MovieIntro, v => { cfg.SmartSkip.MovieIntro = v; SaveSettings(); }));
         skipOptions.Children.Add(MakeToggleRow(
             "从剧集手动快进中学习",
-            "在同季至少 3 集手动快进相似区间后给出建议，确认保存后生效。学习记录仅保存在本机，关闭学习后仍会保留。",
+            "同季至少 3 集快进相似时段后给出建议。关闭后仍保留本机记录。",
             cfg.SmartSkip.LearnSeries, v => { cfg.SmartSkip.LearnSeries = v; SaveSettings(); }));
-        body.Children.Add(skipOptions);
+        skipSection.Children.Add(skipOptions);
         // Users can remove local observations even with the master switch off.
         var historyStatus = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
         var confirmPanel = new StackPanel { Spacing = 8, MaxWidth = 280 };
@@ -1003,12 +951,11 @@ public static class SettingsUiPatches
         };
         historyRow.Children.Add(new Button { Content = "清空全部学习记录", Flyout = clearFlyout });
         historyRow.Children.Add(historyStatus);
-        body.Children.Add(historyRow);
-        body.Children.Add(MakeDivider(dividerBrush));
+        skipSection.Children.Add(historyRow);
 
-        body.Children.Add(MakeToggleRow(
+        bufSection.Children.Add(MakeToggleRow(
             "极速快进响应",
-            "单次跳转跳过 60 毫秒防抖，连续操作仍合并处理。缓冲阈值由播放策略控制。",
+            "单次跳转立即响应，连续操作合并处理。",
             cfg.FastSeekMode, v => { cfg.FastSeekMode = v; SaveSettings(); }));
 
         var poolBox = new ComboBox { Header = "百度网盘多连接流池", MinWidth = 185 };
@@ -1021,26 +968,27 @@ public static class SettingsUiPatches
             SaveSettings();
             RefreshHeaderSummary();
         };
-        body.Children.Add(poolBox);
-        body.Children.Add(new TextBlock
+        var cloudSection = new StackPanel { Spacing = 8 };
+        cloudSection.Children.Add(poolBox);
+        cloudSection.Children.Add(new TextBlock
         {
-            Text = "智能模式仅用于百度原画直链，播放失败后在官方重试时关闭本次加速。开启模式持续使用多连接，可能触发限流。",
+            Text = "智能模式仅加速原画直链。持续开启可能触发限流。",
             FontSize = 12, TextWrapping = TextWrapping.Wrap
         });
-        body.Children.Add(MakeToggleRow(
+        cloudSection.Children.Add(MakeToggleRow(
             "合并百度网盘字幕请求（实验性）",
-            "同一次起播中共享重复查询的字幕列表，失败后允许重新获取。默认关闭。",
+            "同一次起播只查询一次字幕，失败时可重试。",
             cfg.MergeBaiduSubtitleRequests, v => { cfg.MergeBaiduSubtitleRequests = v; SaveSettings(); }));
 
-        body.Children.Add(MakeToggleRow(
+        bufSection.Children.Add(MakeToggleRow(
             "进度条显示多段缓存",
-            "浅灰线标出本次播放观测到的缓冲区间，跳转后保留历史片段。区间为估算值，实际缓存可能已被回收。",
+            "浅灰线标出已观测到的缓冲片段。",
             cfg.ShowBufferBarOnSeekBar,
             v => { cfg.ShowBufferBarOnSeekBar = v; SaveSettings(); }));
 
-        body.Children.Add(MakeToggleRow(
-            "播放时默认展开内置状态监控浮层",
-            "显示网速、缓冲秒数、内核磁盘缓存命中与码率。无论开关与否，播放时随时可按 F9 或 Ctrl+Shift+D 切换。",
+        bufSection.Children.Add(MakeToggleRow(
+            "播放时显示诊断信息",
+            "按 F9 可随时显示或隐藏。",
             cfg.AutoShowStatsHud,
             v => { cfg.AutoShowStatsHud = v; SaveSettings(); }));
 
@@ -1051,9 +999,8 @@ public static class SettingsUiPatches
         {
             var (pHits, pDl, pPending, _, pRec, pDel) = PosterWallPatches.GetDetailedStats();
             string breakdown = PosterWallPatches.GetFailureBreakdownText();
-            posterDescTb.Text = $"IPv4 优先 + 代理/直连双路回退 + 豆瓣镜像轮换与 WebP→JPG 降级 + 后台自动补重试（主界面按 Ctrl+Shift+R 可随时一键重试）。\n"
-                              + $"本次会话：命中 {pHits} / 下载 {pDl} / 重试恢复 {pRec} / 待重试 {pPending} / 清理损坏 {pDel}"
-                              + (string.IsNullOrEmpty(breakdown) ? "" : $"（{breakdown}）");
+            posterDescTb.Text = pPending == 0 ? "按 Ctrl+Shift+R 重试失败的下载。" : $"待重试 {pPending} 张  {breakdown}";
+            ToolTipService.SetToolTip(posterDescTb, $"命中 {pHits} · 下载 {pDl} · 恢复 {pRec} · 已清理 {pDel}");
             btnRetryPosters.Content = FormatRetryPosterBtn(pPending);
         }
         RefreshPosterStatsLabel();
@@ -1084,7 +1031,7 @@ public static class SettingsUiPatches
         var posterLeft = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
         posterLeft.Children.Add(new TextBlock
         {
-            Text = "海报墙空白修复（镜像轮换 + 代理回退 + 自动/手动重试）",
+            Text = "修复空白海报",
             FontSize = 14,
             FontWeight = FontWeights.Medium
         });
@@ -1098,6 +1045,7 @@ public static class SettingsUiPatches
             MinWidth = 0,
             VerticalAlignment = VerticalAlignment.Center
         };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(posterToggle, "修复空白海报");
         posterToggle.Toggled += (_, _) =>
         {
             if (cfg.FixPosterWall == posterToggle.IsOn) return;
@@ -1107,22 +1055,19 @@ public static class SettingsUiPatches
         Grid.SetColumn(posterToggle, 1);
         posterRow.Children.Add(posterLeft);
         posterRow.Children.Add(posterToggle);
-        body.Children.Add(posterRow);
+        var posterSection = new StackPanel { Spacing = 12 };
+        posterSection.Children.Add(PosterWallPanel.Create(SaveSettings));
+        posterSection.Children.Add(MakeDivider(dividerBrush));
+        posterSection.Children.Add(posterRow);
+        posterSection.Children.Add(btnRetryPosters);
 
-        body.Children.Add(MakeToggleRow(
-            "详情页演员点击查看关联作品",
-            "点击电影/剧集详情页中的演员或导演头像，弹出库内关联作品与可选 TMDB 完整作品列表。",
+        var actorSection = new StackPanel { Spacing = 10 };
+        actorSection.Children.Add(MakeToggleRow(
+            "显示演员关联作品",
+            "在详情页点演员或导演头像查看作品。",
             cfg.EnableActorFilmography,
             v => { cfg.EnableActorFilmography = v; SaveSettings(); }));
 
-        body.Children.Add(MakeDivider(dividerBrush));
-
-        // ============================================================
-        // 6. Actor index & optional TMDB API Key
-        // ============================================================
-        body.Children.Add(PosterWallPanel.Create(page, SaveSettings));
-        body.Children.Add(MakeDivider(dividerBrush));
-        var actorSection = new StackPanel { Spacing = 8 };
         var idxStatus = new TextBlock
         {
             Text = "正在读取本地演员索引…",
@@ -1137,8 +1082,7 @@ public static class SettingsUiPatches
             try
             {
                 var (total, crew) = await Task.Run(ActorIndexService.GetIndexStats);
-                if (!scanStarted)
-                    idxStatus.Text = $"本地演员索引：已收录 {crew} / {total} 部库中影片（不填 TMDB Key 也能查库内作品）";
+                if (!scanStarted) idxStatus.Text = $"含演职员信息的作品 {crew} / {total} 部";
             }
             catch (Exception ex)
             {
@@ -1175,12 +1119,11 @@ public static class SettingsUiPatches
             }
         };
 
-        var tmdbRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         var tmdbKeyBox = new TextBox
         {
-            PlaceholderText = "可选：TMDB API Key（v3 Key 或 v4 Token，用于展示演员全部作品）",
+            Header = "TMDB 凭据（可选）", PlaceholderText = "v3 Key 或 v4 Token",
             Text = cfg.TmdbApiKey,
-            Width = 380
+            HorizontalAlignment = HorizontalAlignment.Stretch
         };
         var tmdbSaveBtn = new Button { Content = "保存 Key" };
         tmdbKeyBox.TextChanged += (_, _) => tmdbSaveBtn.Content = "保存 Key";
@@ -1196,15 +1139,10 @@ public static class SettingsUiPatches
             }
             tmdbSaveBtn.Content = string.IsNullOrEmpty(cfg.TmdbApiKey) ? "已清空" : "已保存";
         };
-        tmdbRow.Children.Add(tmdbKeyBox);
-        tmdbRow.Children.Add(tmdbSaveBtn);
 
         actorSection.Children.Add(idxStatus);
         actorSection.Children.Add(idxScanBtn);
-        actorSection.Children.Add(tmdbRow);
-        body.Children.Add(actorSection);
-
-        body.Children.Add(MakeDivider(dividerBrush));
+        actorSection.Children.Add(ActionField(tmdbKeyBox, tmdbSaveBtn));
 
         // ============================================================
         // 7. Footer (paths & open mod dir)
@@ -1215,7 +1153,7 @@ public static class SettingsUiPatches
 
         var footerText = new TextBlock
         {
-            Text = $"配置：{ModConfig.ConfigPath}  |  日志：{ModLog.LogPath}",
+            Text = "配置文件与运行日志",
             FontSize = 11,
             TextWrapping = TextWrapping.Wrap,
             VerticalAlignment = VerticalAlignment.Center
@@ -1238,7 +1176,18 @@ public static class SettingsUiPatches
         };
         Grid.SetColumn(openModDirBtn, 1);
         footerRow.Children.Add(openModDirBtn);
-        body.Children.Add(footerRow);
+        updateSection.Children.Add(footerRow);
+
+        // Keep the main actions and actionable alerts above the collapsed groups.
+        body.Children.Add(Group("播放与缓冲", "\uE768", bufSection));
+        body.Children.Add(Group("片头片尾", "\uE893", skipSection));
+        body.Children.Add(Group("海报墙", "\uEB9F", posterSection));
+        body.Children.Add(Group("演员作品", "\uE716", actorSection));
+        body.Children.Add(Group("百度网盘", "\uE753", cloudSection));
+        var cache = Group("缓存与清理", "\uE8B7", dirSection);
+        cache.Expanding += (_, _) => RefreshDirLabels();
+        body.Children.Add(cache);
+        body.Children.Add(Group("更新与启动", "\uE895", updateSection));
 
         expander.Content = body;
         container.Children.Add(expander);
@@ -1354,6 +1303,46 @@ public static class SettingsUiPatches
     private static string FormatMaxBufLabel(int sec)
         => $"最大提前缓冲时长：{sec} 秒（{sec / 60.0:F1} 分钟）";
 
+    private static Expander Group(string title, string glyph, StackPanel content)
+    {
+        var header = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
+        header.Children.Add(new FontIcon { Glyph = glyph, FontSize = 16, Opacity = 0.85 });
+        header.Children.Add(new TextBlock { Text = title, VerticalAlignment = VerticalAlignment.Center });
+        var section = new Expander
+        {
+            Header = header, Content = content,
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+            HorizontalContentAlignment = HorizontalAlignment.Stretch,
+            Padding = new Thickness(16, 12, 16, 16)
+        };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(section, title);
+        return section;
+    }
+
+    private static Grid ActionField(TextBox field, Button action)
+    {
+        var row = new Grid { ColumnSpacing = 8 };
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        row.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        Grid.SetColumn(action, 1);
+        action.VerticalAlignment = VerticalAlignment.Bottom;
+        row.Children.Add(field);
+        row.Children.Add(action);
+        return row;
+    }
+
+    private static StackPanel Actions(params Button[] buttons)
+    {
+        var row = new StackPanel { Spacing = 8, Orientation = Orientation.Horizontal };
+        foreach (var button in buttons) row.Children.Add(button);
+        row.SizeChanged += (_, e) =>
+        {
+            if (e.NewSize.Width != e.PreviousSize.Width)
+                row.Orientation = e.NewSize.Width < 360 ? Orientation.Vertical : Orientation.Horizontal;
+        };
+        return row;
+    }
+
     private static Border MakeDivider(Brush brush) => new()
     {
         Height = 1,
@@ -1367,7 +1356,7 @@ public static class SettingsUiPatches
         grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
         var left = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
-        left.Children.Add(new TextBlock { Text = title, FontSize = 14, FontWeight = FontWeights.Medium });
+        left.Children.Add(new TextBlock { Text = title, TextWrapping = TextWrapping.Wrap, FontSize = 14, FontWeight = FontWeights.Medium });
         var descTb = new TextBlock { Text = desc, FontSize = 12, TextWrapping = TextWrapping.Wrap };
         descTb.Opacity = 0.78;
         left.Children.Add(descTb);
@@ -1381,6 +1370,7 @@ public static class SettingsUiPatches
             MinWidth = 0,
             VerticalAlignment = VerticalAlignment.Center
         };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(toggle, title);
         bool lastValue = initial;
         toggle.Toggled += (_, _) =>
         {

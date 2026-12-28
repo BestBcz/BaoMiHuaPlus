@@ -79,6 +79,10 @@ internal sealed class LibraryDialog
             _searchDelay.Tick -= SearchReady;
             _scanning?.Cancel();
         };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_search, "搜索媒体库");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_filter, "作品筛选");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_folder, "收藏分类");
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(_tag, "收藏标签");
         Add(Row(_search, _scan));
         foreach (string label in new[] { "全部作品", "电影", "剧集", "本地收藏", "多版本", "疑似重复", "缺集线索", "资料不全" })
             _filter.Items.Add(label);
