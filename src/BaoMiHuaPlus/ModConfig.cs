@@ -176,6 +176,21 @@ public sealed class ModConfig
         lock (_lock) return SmartSkip.TrySaveRule(key, rule, TrySave);
     }
 
+    internal bool TryRecordSkip(string seasonKey, SkipSample sample, long? expectedRevision = null)
+    {
+        lock (_lock)
+        {
+            if (!SmartSkip.Enabled || !SmartSkip.LearnSeries || sample == null ||
+                (expectedRevision.HasValue && expectedRevision != SmartSkip.LearningRevision)) return false;
+            return SmartSkip.TryChangeHistory(seasonKey, sample, TrySave);
+        }
+    }
+
+    internal bool TryClearSkipHistory(string? seasonKey = null)
+    {
+        lock (_lock) return SmartSkip.TryChangeHistory(seasonKey, null, TrySave);
+    }
+
     private bool WriteConfig(bool overwrite)
     {
         lock (_lock)

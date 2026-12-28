@@ -949,6 +949,11 @@ public static class SettingsUiPatches
             Margin = new Thickness(16, 0, 0, 0),
             Visibility = cfg.SmartSkip.Enabled ? Visibility.Visible : Visibility.Collapsed
         };
+        var historyRow = new StackPanel
+        {
+            Spacing = 4, Margin = skipOptions.Margin,
+            Visibility = cfg.SmartSkip.Enabled || cfg.SmartSkip.HasHistory ? Visibility.Visible : Visibility.Collapsed
+        };
         body.Children.Add(MakeToggleRow(
             "智能跳过片头片尾",
             "有时间标记时显示跳过按钮。可在播放页打开“片头片尾”编辑标记，规则保存在本机。",
@@ -956,6 +961,7 @@ public static class SettingsUiPatches
             {
                 cfg.SmartSkip.Enabled = v;
                 skipOptions.Visibility = v ? Visibility.Visible : Visibility.Collapsed;
+                historyRow.Visibility = v || cfg.SmartSkip.HasHistory ? Visibility.Visible : Visibility.Collapsed;
                 SaveSettings();
             }));
         skipOptions.Children.Add(MakeToggleRow(
@@ -966,7 +972,38 @@ public static class SettingsUiPatches
             "电影片头提示",
             "默认只提示电影片尾。开启后也提示片头，电影始终由你决定是否跳过。",
             cfg.SmartSkip.MovieIntro, v => { cfg.SmartSkip.MovieIntro = v; SaveSettings(); }));
+        skipOptions.Children.Add(MakeToggleRow(
+            "从剧集手动快进中学习",
+            "在同季至少 3 集手动快进相似区间后给出建议，确认保存后生效。学习记录仅保存在本机，关闭学习后仍会保留。",
+            cfg.SmartSkip.LearnSeries, v => { cfg.SmartSkip.LearnSeries = v; SaveSettings(); }));
         body.Children.Add(skipOptions);
+        // Users can remove local observations even with the master switch off.
+        var historyStatus = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
+        var confirmPanel = new StackPanel { Spacing = 8, MaxWidth = 280 };
+        confirmPanel.Children.Add(new TextBlock
+        {
+            Text = "清空所有剧集的学习记录？已保存的片头片尾标记会保留。",
+            TextWrapping = TextWrapping.Wrap
+        });
+        var confirmButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        var cancelClear = new Button { Content = "取消" };
+        var confirmClear = new Button { Content = "确认清空" };
+        confirmButtons.Children.Add(cancelClear);
+        confirmButtons.Children.Add(confirmClear);
+        confirmPanel.Children.Add(confirmButtons);
+        var clearFlyout = new Flyout { Content = confirmPanel };
+        cancelClear.Click += (_, _) => clearFlyout.Hide();
+        confirmClear.Click += (_, _) =>
+        {
+            clearFlyout.Hide();
+            bool cleared = cfg.TryClearSkipHistory();
+            historyStatus.Text = cleared ? "已清空学习记录，已保存的标记保持不变。" : "清空失败，学习记录已保留。请检查配置文件是否可写后重试。";
+            historyStatus.Visibility = Visibility.Visible;
+            RefreshConfigWarning();
+        };
+        historyRow.Children.Add(new Button { Content = "清空全部学习记录", Flyout = clearFlyout });
+        historyRow.Children.Add(historyStatus);
+        body.Children.Add(historyRow);
         body.Children.Add(MakeDivider(dividerBrush));
 
         body.Children.Add(MakeToggleRow(

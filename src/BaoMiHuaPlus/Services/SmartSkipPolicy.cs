@@ -23,6 +23,7 @@ internal sealed class SmartSkipPolicy
     private const int NativeGraceMs = 750;
     private readonly HashSet<SkipPart> _handled = [];
     private readonly Queue<(long At, double SeenBefore)> _unmarked = new(4);
+    private double? _unmarkedFrom;
     private SkipRange? _active;
     private bool _canAuto;
     private long? _started;
@@ -45,27 +46,30 @@ internal sealed class SmartSkipPolicy
         // still not evidence that the viewer played across the boundary.
         bool jump = delta < -0.25 || delta > elapsed * 0.004 + 0.75;
         bool advancing = playing && delta > 0 && elapsed is > 0 and <= MaxTickGapMs && !jump;
-        bool wasStalled = _previousAt - _lastProgressAt >= StalledMs;
         _previous = valid && !seeking ? position : double.NaN;
         _previousAt = nowMs;
-        if (valid) _furthest = Math.Max(_furthest, position);
+        // Loading at zero is not a viewed frame. A real seek or rebind still
+        // consumes the initial-start opportunity, even at position zero.
+        if (valid && (playing || position > 0)) _furthest = Math.Max(_furthest, position);
         if (seeking) _furthest = Math.Max(0, _furthest);
 
         if (nowMs - _skippedAt >= UndoMs) _undo = null;
         // The host may show its button a few polls after crossing a marker. Keep
         // only recent, uninterrupted playback evidence, never a resumed position.
-        bool starting = seen < 0 && position <= 1;
-        if (!valid || !playing || seeking || jump || _undo.HasValue) _unmarked.Clear();
+        bool starting = valid && seen < 0 && position <= 1;
+        if (!valid || !playing || seeking || jump || _undo.HasValue ||
+            (!starting && elapsed >= StalledMs))
+            ClearEntryEvidence();
         else if (range == null && (starting || advancing))
         {
+            _unmarkedFrom ??= seen;
             if (_unmarked.Count == 4) _unmarked.Dequeue();
             _unmarked.Enqueue((nowMs, seen));
         }
         while (_unmarked.TryPeek(out var old) && nowMs - old.At > NativeGraceMs)
             _unmarked.Dequeue();
-        bool lateNative = native && range is { } marker && _unmarked.TryPeek(out var sample) &&
-            sample.SeenBefore < marker.Start;
-        if (range.HasValue) _unmarked.Clear();
+        bool lateNative = native && range is { } marker && CrossedNativeMarker(marker, seen, advancing);
+        if (range.HasValue) ClearEntryEvidence();
 
         if (_undo.HasValue || !valid || range is not { } part || !part.IsValid(duration) ||
             position < part.Start || position >= part.End || _handled.Contains(part.Part))
@@ -91,9 +95,14 @@ internal sealed class SmartSkipPolicy
 
         // Playing can survive a stall. Ignore repeated clock values briefly, then
         // wait for progress. After a stall or a blocked UI, offer a full countdown.
-        if (elapsed > MaxTickGapMs || (wasStalled && advancing)) _started = null;
+        // Evaluate the gap before recording this tick. The media clock may
+        // advance through the entire cancel window while the UI is blocked.
+        if (_started.HasValue && nowMs - _lastProgressAt >= StalledMs)
+        {
+            if (!(delta > 0)) return new(true, false, false, 0);
+            _started = null;
+        }
         if (!_started.HasValue || advancing) _lastProgressAt = nowMs;
-        if (nowMs - _lastProgressAt >= StalledMs) return new(true, false, false, 0);
         _started ??= nowMs;
         long remaining = CountdownMs - (nowMs - _started.Value);
         if (remaining > 0) return new(true, false, false, (int)((remaining + 999) / 1000));
@@ -126,12 +135,32 @@ internal sealed class SmartSkipPolicy
         return nowMs - _skippedAt < UndoMs ? target : null;
     }
 
+    private bool CrossedNativeMarker(SkipRange marker, double seen, bool advancing)
+    {
+        // Require uninterrupted playback from before the actual marker. Seeking
+        // or resuming in the first second of an outro must not count as entry.
+        if (_unmarkedFrom is not double from || from >= marker.Start) return false;
+
+        // 1.2.6 uses whole seconds: intro requires elapsed > 0, outro requires
+        // remaining < relative_end. Measure UI latency from eligibility, not
+        // from the marker. At half speed these can be two wall seconds apart.
+        double eligible = marker.Part == SkipPart.Intro ? Math.Max(1, marker.Start) : marker.Start + 1;
+        return (advancing && seen < eligible) ||
+            (_unmarked.TryPeek(out var sample) && sample.SeenBefore < eligible);
+    }
+
+    private void ClearEntryEvidence()
+    {
+        _unmarked.Clear();
+        _unmarkedFrom = null;
+    }
+
     public void Suspend()
     {
         _active = null;
         _started = null;
         _canAuto = false;
-        _unmarked.Clear();
+        ClearEntryEvidence();
         _previous = double.NaN;
     }
 
