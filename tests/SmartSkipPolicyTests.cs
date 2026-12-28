@@ -40,7 +40,8 @@ internal static partial class Program
         Check(At(13, 3300, intro) == default && At(9, 3500, null, seeking: true) == default &&
             At(10, 4500, intro) == default, "cancel survives reload and manual replay");
         At(99, 94000, null);
-        Check(At(100, 95000, outro).Countdown == 3 && At(103, 98000, outro).Execute,
+        Check(At(100, 95000, outro).Countdown == 3 && At(101, 96000, outro).Countdown == 2 &&
+            At(102, 97000, outro).Countdown == 1 && At(103, 98000, outro).Execute,
             "cancelling the intro leaves the outro independent");
         policy.MarkSkipped(103, 98000);
         Check(At(119, 98100, null, seeking: true) == new SkipDecision(false, false, true, 0) &&
@@ -81,13 +82,36 @@ internal static partial class Program
         policy = new();
         At(0, 0, opening);
         Check(At(6, 6000, opening) == new SkipDecision(true, false, false, 3) &&
+            At(7, 7000, opening).Countdown == 2 &&
             At(8, 8000, opening).Countdown == 1 && At(9, 9000, opening).Execute,
             "blocked UI must offer three new seconds before automatic skip");
+        foreach (int gap in new[] { 1500, 3000, 4000, 5000 })
+        {
+            policy = new();
+            At(0, 0, opening);
+            double resumed = gap / 1000d;
+            Check(At(resumed, gap, opening) == new SkipDecision(true, false, false, 3) &&
+                At(resumed + 1, gap + 1000, opening).Countdown == 2 &&
+                At(resumed + 2, gap + 2000, opening).Countdown == 1 &&
+                At(resumed + 3, gap + 3000, opening).Execute,
+                $"UI gap of {gap} ms with an advancing clock restarts the cancel window");
+        }
+        policy = new();
+        At(0, 0, opening);
+        At(1, 1000, opening);
+        At(4, 4000, opening);
+        policy.Cancel();
+        Check(At(5, 5000, opening) == default, "cancel still works after the UI resumes");
+        policy = new();
+        At(0, 0, opening);
+        Check(At(0, 6000, opening) == manual && At(0.2, 6200, opening).Countdown == 3,
+            "a blocked UI and a frozen clock wait for motion before restarting");
         policy = new();
         At(0, 0, opening);
         Check(At(0, 500, opening).Countdown == 3 && At(0, 1500, opening) == manual &&
             At(0, 3000, opening) == manual && At(0, 5000, opening) == manual &&
-            At(0.2, 5200, opening).Countdown == 3 && At(3.2, 8200, opening).Execute,
+            At(0.2, 5200, opening).Countdown == 3 && At(1.2, 6200, opening).Countdown == 2 &&
+            At(2.2, 7200, opening).Countdown == 1 && At(3.2, 8200, opening).Execute,
             "a frozen media clock in Playing waits for motion and restarts the countdown");
         policy = new();
         At(0, 0, opening);
@@ -110,6 +134,8 @@ internal static partial class Program
         policy.Suspend();
         At(0, 0, null, auto: false);
         Check(At(0.25, 250, opening, native: true).Countdown == 3 &&
+            At(1.25, 1250, opening, native: true).Countdown == 2 &&
+            At(2.25, 2250, opening, native: true).Countdown == 1 &&
             At(3, 3000, opening, native: true).Countdown == 1 &&
             At(3.25, 3250, opening, native: true).Execute,
             "initial loading and a delayed native button still allow three full seconds to cancel");
