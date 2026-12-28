@@ -44,7 +44,14 @@ internal static class SmartSkipResolver
         if (service.IsIntroTime(position))
             result = new(SkipPart.Intro, config.intro_start, service.IntroEndTime);
         else if (service.IsOutroTime(position, (long)duration))
-            result = new(SkipPart.Outro, config.outro_start, service.OutroEndTime);
+        {
+            // 1.2.6 uses whole seconds and a strict remaining < relative_end.
+            // A 30-second outro on a 100-second episode is first offered at 71.
+            double firstEligible = config.relative_end is > 0
+                ? (long)duration - config.relative_end.Value + 1
+                : config.outro_start;
+            result = new(SkipPart.Outro, Math.Max(config.outro_start, firstEligible), service.OutroEndTime);
+        }
         return ReferenceEquals(service.CurrentConfig, config) ? result : null;
     }
 

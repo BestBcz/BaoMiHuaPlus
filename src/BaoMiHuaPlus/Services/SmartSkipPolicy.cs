@@ -23,6 +23,8 @@ internal sealed class SmartSkipPolicy
     private const int NativeGraceMs = 750;
     private readonly HashSet<SkipPart> _handled = [];
     private readonly Queue<(long At, double SeenBefore)> _unmarked = new(4);
+    private bool _playingFromStart;
+    private long? _firstSecondAt;
     private SkipRange? _active;
     private bool _canAuto;
     private long? _started;
@@ -47,24 +49,37 @@ internal sealed class SmartSkipPolicy
         bool advancing = playing && delta > 0 && elapsed is > 0 and <= MaxTickGapMs && !jump;
         _previous = valid && !seeking ? position : double.NaN;
         _previousAt = nowMs;
-        if (valid) _furthest = Math.Max(_furthest, position);
+        // Loading at zero is not a viewed frame. A real seek or rebind still
+        // consumes the initial-start opportunity, even at position zero.
+        if (valid && (playing || position > 0)) _furthest = Math.Max(_furthest, position);
         if (seeking) _furthest = Math.Max(0, _furthest);
 
         if (nowMs - _skippedAt >= UndoMs) _undo = null;
         // The host may show its button a few polls after crossing a marker. Keep
         // only recent, uninterrupted playback evidence, never a resumed position.
-        bool starting = seen < 0 && position <= 1;
-        if (!valid || !playing || seeking || jump || _undo.HasValue) _unmarked.Clear();
-        else if (range == null && (starting || advancing))
+        bool starting = valid && seen < 0 && position <= 1;
+        if (!valid || !playing || seeking || jump || _undo.HasValue ||
+            (!starting && elapsed >= StalledMs))
+            ClearEntryEvidence();
+        else
         {
-            if (_unmarked.Count == 4) _unmarked.Dequeue();
-            _unmarked.Enqueue((nowMs, seen));
+            // The host cannot offer a zero-based intro until its clock reaches
+            // one second. Start the UI grace period then, even at slow speeds.
+            if (starting) _playingFromStart = true;
+            if (_playingFromStart && position >= 1) _firstSecondAt ??= nowMs;
+            if (range == null && (starting || advancing))
+            {
+                if (_unmarked.Count == 4) _unmarked.Dequeue();
+                _unmarked.Enqueue((nowMs, seen));
+            }
         }
         while (_unmarked.TryPeek(out var old) && nowMs - old.At > NativeGraceMs)
             _unmarked.Dequeue();
-        bool lateNative = native && range is { } marker && _unmarked.TryPeek(out var sample) &&
-            sample.SeenBefore < marker.Start;
-        if (range.HasValue) _unmarked.Clear();
+        bool lateNative = native && range is { } marker &&
+            (marker is { Part: SkipPart.Intro, Start: 0 }
+                ? _playingFromStart && (!_firstSecondAt.HasValue || nowMs - _firstSecondAt.Value <= NativeGraceMs)
+                : _unmarked.TryPeek(out var sample) && sample.SeenBefore < marker.Start);
+        if (range.HasValue) ClearEntryEvidence();
 
         if (_undo.HasValue || !valid || range is not { } part || !part.IsValid(duration) ||
             position < part.Start || position >= part.End || _handled.Contains(part.Part))
@@ -130,12 +145,19 @@ internal sealed class SmartSkipPolicy
         return nowMs - _skippedAt < UndoMs ? target : null;
     }
 
+    private void ClearEntryEvidence()
+    {
+        _unmarked.Clear();
+        _playingFromStart = false;
+        _firstSecondAt = null;
+    }
+
     public void Suspend()
     {
         _active = null;
         _started = null;
         _canAuto = false;
-        _unmarked.Clear();
+        ClearEntryEvidence();
         _previous = double.NaN;
     }
 

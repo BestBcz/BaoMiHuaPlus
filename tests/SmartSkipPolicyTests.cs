@@ -144,6 +144,44 @@ internal static partial class Program
         Check(At(12, 3500, null).CanUndo && policy.TakeUndo(3500) == 3.25,
             "temporary loss of seekability preserves undo");
 
+        void StartWithoutMarker()
+        {
+            policy = new();
+            At(0, 0, null, playing: false);
+            At(0, 250, null);
+            At(0.5, 750, null);
+        }
+        StartWithoutMarker();
+        At(1, 1250, null);
+        Check(At(1.75, 2000, opening, native: true).Countdown == 3,
+            "loading at zero preserves the first eligible second plus UI grace");
+        policy.Cancel();
+        Check(At(2, 2250, opening, native: true) == default, "cancel a delayed native opening");
+        StartWithoutMarker();
+        At(1, 1250, null);
+        Check(At(1.751, 2001, opening, native: true) == manual,
+            "a native intro arriving after the eligibility grace stays manual");
+        StartWithoutMarker();
+        At(0.6, 1000, null, playing: false);
+        Check(At(1, 1500, opening, native: true) == manual, "pause clears evidence of a natural start");
+        StartWithoutMarker();
+        At(0.75, 1000, null, seeking: true);
+        Check(At(1, 1250, opening, native: true) == manual, "a seek before one second cannot arm a native intro");
+        StartWithoutMarker();
+        policy.Rebind();
+        Check(At(1, 1250, opening, native: true) == manual, "a reloaded opening stays manual");
+        StartWithoutMarker();
+        policy.Suspend();
+        Check(At(1, 1250, opening, native: true) == manual, "suspend discards unconfirmed opening evidence");
+        StartWithoutMarker();
+        Check(At(1, 1250, opening) == manual, "the first-second exception never arms a late local rule");
+        StartWithoutMarker();
+        Check(At(1, 2750, opening, native: true) == manual, "an interrupted initial clock stays manual");
+        policy = new();
+        for (int ms = 0; ms < 2000; ms += 250) At(ms / 2000d, ms, null);
+        Check(At(1, 2000, opening, native: true).Countdown == 3,
+            "at half speed the native opening still waits for one second of media");
+
         void BeforeDelayedMarker()
         {
             policy = new();
