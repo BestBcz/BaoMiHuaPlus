@@ -18,6 +18,7 @@ $PathCacheFile = Join-Path $ScriptDir 'baomihua_path.txt'
 $UpdateStateFile = Join-Path $ScriptDir 'update_state.json'
 $PendingUpdateFile = Join-Path $ScriptDir 'update_staging\pending_update.json'
 $ApplyUpdateScript = Join-Path $ScriptDir 'ApplyUpdate.ps1'
+$UpdateRecoveryFile = Join-Path $ScriptDir 'update_backup\recovery_required.txt'
 $RepoOwner = 'BestBcz'
 $RepoName = 'BaoMiHuaPlus'
 
@@ -79,17 +80,37 @@ function Compare-SemVer([string]$A, [string]$B) {
         $vb = if ($i -lt $pb.Count -and $pb[$i] -match '^\d+$') { [int]$pb[$i] } else { 0 }
         if ($va -ne $vb) { return $va.CompareTo($vb) }
     }
+    # GitHub's latest stable release supersedes a local RC with the same version.
+    $aPre = ($A -split '\+')[0].Contains('-')
+    $bPre = ($B -split '\+')[0].Contains('-')
+    if ($aPre -ne $bPre) { return $bPre.CompareTo($aPre) }
     return 0
+}
+
+function Stop-ForUpdateFailure([int]$Code, [string]$Detail = '') {
+    $log = Join-Path $ScriptDir 'BaoMiHuaPlus_update.log'
+    $message = switch ($Code) {
+        10 { '更新失败，已回滚。重新启动即可使用旧版本。' }
+        12 { "更新或回滚未完成，请先检查备份和日志。若存在恢复标记，请在确认文件已恢复后再移除：$UpdateRecoveryFile" }
+        default { "未能应用更新（退出码 $Code）。$Detail" }
+    }
+    try { Add-Content -LiteralPath $log -Encoding UTF8 -Value "Launcher stopped: $message" } catch {}
+    if (-not $Silent) { Show-Msg "$message`n日志：$log" 'BaoMiHua+ 更新异常' 'Warning' }
+    exit $Code
 }
 
 function Invoke-PendingUpdateIfPresent {
     if (-not (Test-Path -LiteralPath $PendingUpdateFile -PathType Leaf)) { return }
-    if (-not (Test-Path -LiteralPath $ApplyUpdateScript -PathType Leaf)) { return }
+    if (-not (Test-Path -LiteralPath $ApplyUpdateScript -PathType Leaf)) {
+        Stop-ForUpdateFailure 3 '缺少 ApplyUpdate.ps1。'
+    }
     try {
         $running = @(Get-Process -Name 'BaoMiHua' -ErrorAction SilentlyContinue)
         if ($running.Count -gt 0) { return }
         & $ApplyUpdateScript -ModRoot $ScriptDir -Quiet
-    } catch {}
+        $code = $LASTEXITCODE
+    } catch { Stop-ForUpdateFailure 12 $_.Exception.Message }
+    if ($code -ne 0) { Stop-ForUpdateFailure $code }
 }
 
 function Get-ConfiguredMirrorPrefix {
@@ -302,7 +323,8 @@ function Invoke-StandaloneUpdateCheck {
     $runner = Join-Path $stagingDir 'run_apply.ps1'
     Copy-Item -LiteralPath $applySource -Destination $runner -Force
 
-    & $runner -ModRoot $ScriptDir -WaitPid $waitPid
+    & $runner -ModRoot $ScriptDir -WaitPid $waitPid -Quiet
+    if ($LASTEXITCODE -ne 0) { Stop-ForUpdateFailure $LASTEXITCODE }
     if ($LASTEXITCODE -eq 0) {
         $ansOpen = [System.Windows.Forms.MessageBox]::Show(
             "BaoMiHua+ 已成功更新至 v$remoteVer！`n`n是否立即启动网易爆米花？",
@@ -451,6 +473,9 @@ function Test-LastRunHadCriticalPatchBreak([string]$CurrentPluginVer) {
 }
 
 # --- Main ---
+if (-not $ResolveOnly -and (Test-Path -LiteralPath $UpdateRecoveryFile)) {
+    Stop-ForUpdateFailure 12
+}
 if ($CheckUpdate) {
     Invoke-StandaloneUpdateCheck
     exit 0
@@ -459,6 +484,8 @@ if ($CheckUpdate) {
 # 0. Apply any pre-downloaded staged update BEFORE BaoMiHua.exe locks the DLLs (0ms when none)
 if (-not $ResolveOnly -and -not $AfterUpdate) {
     Invoke-PendingUpdateIfPresent
+    # Another updater can claim the pending manifest after our initial check.
+    if (Test-Path -LiteralPath $UpdateRecoveryFile) { Stop-ForUpdateFailure 12 }
 }
 
 $pluginDll = Find-PluginDll
@@ -552,6 +579,8 @@ if ($argList.Count -gt 0) {
     $psi.Arguments = ($argList -join ' ')
 }
 
+# The file picker or restart confirmation may have been open during an update.
+if (Test-Path -LiteralPath $UpdateRecoveryFile) { Stop-ForUpdateFailure 12 }
 $started = [System.Diagnostics.Process]::Start($psi)
 if ($AfterUpdate) {
     if (-not $started) { throw 'Client process was not created.' }

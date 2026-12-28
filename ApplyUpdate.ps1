@@ -17,6 +17,8 @@ $ModRoot = [System.IO.Path]::GetFullPath($ModRoot)
 $StagingDir = Join-Path $ModRoot 'update_staging'
 $PendingPath = Join-Path $StagingDir 'pending_update.json'
 $BackupRoot = Join-Path $ModRoot 'update_backup'
+$recoveryPath = Join-Path $BackupRoot 'recovery_required.txt'
+$backupDir = Join-Path $BackupRoot ((Get-Date -Format 'yyyyMMdd-HHmmss-fff') + '-' + [Guid]::NewGuid().ToString('N').Substring(0, 8))
 $LogPath = Join-Path $ModRoot 'BaoMiHuaPlus_update.log'
 
 function Write-UpdateLog([string]$Msg) {
@@ -30,6 +32,67 @@ function Show-Alert([string]$Text, [string]$Title = 'BaoMiHua+ 更新程序', [s
         $iconEnum = [System.Windows.Forms.MessageBoxIcon]::$Icon
         [void][System.Windows.Forms.MessageBox]::Show($Text, $Title, [System.Windows.Forms.MessageBoxButtons]::OK, $iconEnum)
     } catch {}
+}
+
+# Never follow a junction into another installation or a user's data directory.
+function Assert-UpdatePath([string]$Path) {
+    $base = $ModRoot.TrimEnd('\', '/') + '\'
+    $full = [IO.Path]::GetFullPath($Path).TrimEnd('\', '/')
+    if (-not $full.StartsWith($base, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "Path outside plugin directory: $Path"
+    }
+    while ($full.Length -ge $base.Length) {
+        if ((Test-Path -LiteralPath $full) -and
+            ((Get-Item -LiteralPath $full -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+            throw "Cannot update through a link: $full"
+        }
+        $full = [IO.Path]::GetDirectoryName($full)
+    }
+}
+
+function Get-UpdateFiles([string]$Directory) {
+    foreach ($item in (Get-ChildItem -LiteralPath $Directory -Force)) {
+        if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw "Link in update directory: $($item.FullName)" }
+        if ($item.PSIsContainer) { Get-UpdateFiles $item.FullName } else { $item }
+    }
+}
+
+function Install-UpdateFile([string]$Source, [string]$Destination, [bool]$Overwrite) {
+    # Never copy over a live file. A failed copy or restore only leaves a disposable temp file.
+    $parent = [IO.Path]::GetDirectoryName($Destination)
+    [void][IO.Directory]::CreateDirectory($parent)
+    $temp = Join-Path $parent ([IO.Path]::GetRandomFileName())
+    $output = [IO.File]::Open($temp, 'CreateNew', 'Write', 'None')
+    try {
+        try {
+            $sourceStream = [IO.File]::OpenRead($Source)
+            try { $sourceStream.CopyTo($output) } finally { $sourceStream.Dispose() }
+        } finally { $output.Dispose() }
+        for ($attempt = 1; $attempt -le 5; $attempt++) {
+            try {
+                if ($Overwrite) { [IO.File]::Replace($temp, $Destination, [NullString]::Value) }
+                else { [IO.File]::Move($temp, $Destination) }
+                break
+            } catch {
+                if ($attempt -eq 5) { throw }
+                Start-Sleep -Milliseconds 400
+            }
+        }
+    } finally {
+        if ([IO.File]::Exists($temp)) { [IO.File]::Delete($temp) }
+    }
+}
+
+function Reject-Update([string]$Reason, [int]$Code) {
+    Write-UpdateLog $Reason
+    try {
+        [void][IO.Directory]::CreateDirectory($backupDir)
+        [IO.File]::Move($PendingPath, (Join-Path $backupDir 'failed_update.json'))
+    } catch {
+        Write-UpdateLog "Could not quarantine pending update: $($_.Exception.Message)"
+        exit 12
+    }
+    exit $Code
 }
 
 function Wait-HostExit {
@@ -68,6 +131,16 @@ function Start-UpdatedClient {
 
 Write-UpdateLog "=== ApplyUpdate started (ModRoot=$ModRoot, WaitPid=$WaitPid, Relaunch=$Relaunch) ==="
 
+try {
+    Assert-UpdatePath $PendingPath
+    Assert-UpdatePath $backupDir
+    if (Test-Path -LiteralPath $recoveryPath) { throw "Unfinished update. See $recoveryPath" }
+} catch {
+    Write-UpdateLog $_.Exception.Message
+    Show-Alert "无法安全应用更新，请先检查更新日志：$LogPath"
+    exit 12
+}
+
 if (-not (Test-Path -LiteralPath $PendingPath -PathType Leaf)) {
     Write-UpdateLog "No pending_update.json found; exiting."
     exit 0
@@ -76,21 +149,25 @@ if (-not (Test-Path -LiteralPath $PendingPath -PathType Leaf)) {
 try {
     $pending = Get-Content -LiteralPath $PendingPath -Encoding UTF8 -Raw | ConvertFrom-Json
 } catch {
-    Write-UpdateLog "Failed to parse pending_update.json: $($_.Exception.Message)"
-    exit 1
+    Reject-Update "Failed to parse pending_update.json: $($_.Exception.Message)" 1
 }
 
-$payloadDir = [string]$pending.PayloadDir
-if ([string]::IsNullOrWhiteSpace($payloadDir) -or -not (Test-Path -LiteralPath $payloadDir -PathType Container)) {
-    Write-UpdateLog "PayloadDir missing: $payloadDir"
-    try { Remove-Item -LiteralPath $PendingPath -Force -ErrorAction SilentlyContinue } catch {}
-    exit 2
+try {
+    # Releases use payload\ or a single wrapper directory beneath it.
+    $payloadRoot = Join-Path $StagingDir 'payload'
+    $payloadDir = [IO.Path]::GetFullPath([string]$pending.PayloadDir).TrimEnd('\', '/')
+    if ($payloadDir -ine $payloadRoot -and [IO.Path]::GetDirectoryName($payloadDir) -ine $payloadRoot) {
+        throw "Unexpected payload directory: $payloadDir"
+    }
+    Assert-UpdatePath $payloadDir
+    if (-not (Test-Path -LiteralPath $payloadDir -PathType Container)) { throw "PayloadDir missing: $payloadDir" }
+} catch {
+    Reject-Update $_.Exception.Message 2
 }
 
 $stagedDll = Join-Path $payloadDir 'dist\BaoMiHuaPlus.dll'
 if (-not (Test-Path -LiteralPath $stagedDll -PathType Leaf)) {
-    Write-UpdateLog "Staged DLL missing: $stagedDll"
-    exit 3
+    Reject-Update "Staged DLL missing: $stagedDll" 3
 }
 
 try {
@@ -125,109 +202,117 @@ if ($pending.PreserveFiles) {
     }
 }
 
-$timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-$backupDir = Join-Path $BackupRoot $timestamp
-$backedUpRelPaths = New-Object System.Collections.Generic.List[string]
-$copiedRelPaths = New-Object System.Collections.Generic.List[string]
-
+# Keep a marker outside staging until either the update or its rollback is complete.
+# A second launcher must not consume the same manifest or open a mixed installation.
+$failedManifest = Join-Path $backupDir 'failed_update.json'
+$installedManifest = Join-Path $backupDir 'installed_update.json'
 try {
-    New-Item -ItemType Directory -Path $backupDir -Force | Out-Null
-
-    $payloadRootFull = [System.IO.Path]::GetFullPath($payloadDir).TrimEnd('\', '/') + '\'
-    $payloadFiles = @(Get-ChildItem -LiteralPath $payloadDir -Recurse -File)
-
-    # Phase 1: Backup existing target files that will be overwritten
-    foreach ($pf in $payloadFiles) {
-        $rel = $pf.FullName.Substring($payloadRootFull.Length)
-        $topSeg = ($rel -split '[\\/]')[0]
-        if ($preserveSet.Contains($rel) -or $preserveSet.Contains($topSeg)) { continue }
-        if ($topSeg -ieq 'update_staging' -or $topSeg -ieq 'update_backup') { continue }
-
-        $destPath = Join-Path $ModRoot $rel
-        if (Test-Path -LiteralPath $destPath -PathType Leaf) {
-            $bakPath = Join-Path $backupDir $rel
-            $bakParent = Split-Path -Parent $bakPath
-            if (-not (Test-Path -LiteralPath $bakParent)) {
-                New-Item -ItemType Directory -Path $bakParent -Force | Out-Null
-            }
-            Copy-Item -LiteralPath $destPath -Destination $bakPath -Force
-            $backedUpRelPaths.Add($rel)
-        }
-    }
-    Write-UpdateLog "Backed up $($backedUpRelPaths.Count) file(s) to $backupDir"
-
-    # Phase 2: Replace files from verified staged payload
-    foreach ($pf in $payloadFiles) {
-        $rel = $pf.FullName.Substring($payloadRootFull.Length)
-        $topSeg = ($rel -split '[\\/]')[0]
-        if ($preserveSet.Contains($rel) -or $preserveSet.Contains($topSeg)) { continue }
-        if ($topSeg -ieq 'update_staging' -or $topSeg -ieq 'update_backup') { continue }
-
-        $destPath = Join-Path $ModRoot $rel
-        $destParent = Split-Path -Parent $destPath
-        if (-not (Test-Path -LiteralPath $destParent)) {
-            New-Item -ItemType Directory -Path $destParent -Force | Out-Null
-        }
-
-        $copied = $false
-        for ($attempt = 1; $attempt -le 5; $attempt++) {
-            try {
-                Copy-Item -LiteralPath $pf.FullName -Destination $destPath -Force
-                $copied = $true
-                break
-            } catch {
-                if ($attempt -eq 5) { throw }
-                Start-Sleep -Milliseconds 400
-            }
-        }
-        if ($copied) { $copiedRelPaths.Add($rel) }
-    }
-
-    Write-UpdateLog "Successfully applied v$($pending.TargetVersion) ($($copiedRelPaths.Count) file(s) updated)."
-
-    # Phase 3: Prune old backups (keep latest 3)
+    [void][IO.Directory]::CreateDirectory($backupDir)
+    $marker = [IO.File]::Open($recoveryPath, 'CreateNew', 'Write', 'None')
     try {
-        $oldBackups = @(Get-ChildItem -LiteralPath $BackupRoot -Directory -ErrorAction SilentlyContinue | Sort-Object Name -Descending | Select-Object -Skip 3)
-        foreach ($ob in $oldBackups) {
-            Remove-Item -LiteralPath $ob.FullName -Recurse -Force -ErrorAction SilentlyContinue
-        }
-    } catch {}
-
-    # Phase 4: Clear pending manifest & payload (best-effort; script itself may run from update_staging\run_apply.ps1)
-    try { Remove-Item -LiteralPath $PendingPath -Force -ErrorAction SilentlyContinue } catch {}
-    try { Remove-Item -LiteralPath $payloadDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
-
+        $data = [Text.Encoding]::UTF8.GetBytes($backupDir)
+        $marker.Write($data, 0, $data.Length)
+    } finally { $marker.Dispose() }
+} catch {
+    Write-UpdateLog "Cannot begin update: $($_.Exception.Message)"
+    Show-Alert "无法创建更新备份或有更新尚未完成。请检查：$LogPath"
+    exit 12
 }
-catch {
+
+$plan = New-Object System.Collections.Generic.List[object]
+$changed = New-Object System.Collections.Generic.List[object]
+try {
+    # Consume the manifest before the first write, including on silent startup.
+    [IO.File]::Move($PendingPath, $failedManifest)
+    $payloadFiles = @(Get-UpdateFiles $payloadDir | Sort-Object FullName)
+    foreach ($pf in $payloadFiles) {
+        $rel = $pf.FullName.Substring($payloadDir.Length + 1)
+        $topSeg = ($rel -split '[\\/]')[0]
+        if ($preserveSet.Contains($rel) -or $preserveSet.Contains($topSeg)) { continue }
+        if ($topSeg -like 'config.json.corrupt.*.bak' -or $topSeg -like 'config.json.*.tmp') { continue }
+        if ($topSeg -in 'update_staging', 'update_backup', 'failed_update.json', 'installed_update.json', 'recovery_plan.json') { continue }
+
+        $dest = Join-Path $ModRoot $rel
+        Assert-UpdatePath $dest
+        if ([IO.Directory]::Exists($dest)) { throw "File conflicts with directory: $dest" }
+        $backup = $null
+        if ([IO.File]::Exists($dest)) {
+            $backup = Join-Path $backupDir $rel
+            [void][IO.Directory]::CreateDirectory([IO.Path]::GetDirectoryName($backup))
+            [IO.File]::Copy($dest, $backup)
+        }
+        $plan.Add([pscustomobject]@{ Source = $pf.FullName; Dest = $dest; Backup = $backup; Relative = $rel })
+    }
+    # Manual recovery after a power loss also needs the list of files with no prior version.
+    $recoveryPlan = @($plan | ForEach-Object {
+        [pscustomobject]@{ Path = $_.Relative; HadOriginal = [bool]$_.Backup }
+    })
+    [IO.File]::WriteAllText((Join-Path $backupDir 'recovery_plan.json'), (ConvertTo-Json -InputObject $recoveryPlan))
+    Write-UpdateLog "Backup ready: $backupDir"
+
+    foreach ($item in $plan) {
+        Install-UpdateFile $item.Source $item.Dest ([bool]$item.Backup)
+        $changed.Add($item)
+    }
+    [IO.File]::Move($failedManifest, $installedManifest)
+    [IO.File]::Delete($recoveryPath)
+    Write-UpdateLog "Successfully applied v$($pending.TargetVersion) ($($changed.Count) file(s) updated)."
+} catch {
     $errMsg = $_.Exception.Message
     Write-UpdateLog "ERROR during apply: $errMsg. Initiating rollback..."
-
-    # Automatic rollback from backup
+    $errors = New-Object System.Collections.Generic.List[string]
+    # Deleting the marker may fail after the manifest has already been renamed.
     try {
-        foreach ($rel in $backedUpRelPaths) {
-            $bakPath = Join-Path $backupDir $rel
-            $destPath = Join-Path $ModRoot $rel
-            if (Test-Path -LiteralPath $bakPath -PathType Leaf) {
-                Copy-Item -LiteralPath $bakPath -Destination $destPath -Force -ErrorAction SilentlyContinue
-            }
-        }
-        Write-UpdateLog "Rollback completed ($($backedUpRelPaths.Count) file(s) restored)."
-    } catch {
-        Write-UpdateLog "Rollback encountered error: $($_.Exception.Message)"
-    }
-
-    Show-Alert "应用 BaoMiHua+ v$($pending.TargetVersion) 更新失败，已自动回滚到旧版本。`n`n原因：$errMsg`n详情日志：$LogPath" 'BaoMiHua+ 更新失败（已回滚）' 'Error'
-
-    if ($Relaunch) {
+        if ([IO.File]::Exists($installedManifest)) { [IO.File]::Move($installedManifest, $failedManifest) }
+        if (-not [IO.File]::Exists($failedManifest)) { throw 'Could not isolate failed manifest' }
+    } catch { $errors.Add($_.Exception.Message) }
+    for ($i = $changed.Count - 1; $i -ge 0; $i--) {
+        $item = $changed[$i]
         try {
-            if (Test-Path -LiteralPath $PendingPath) {
-                Move-Item -LiteralPath $PendingPath -Destination (Join-Path $backupDir 'failed_update.json')
+            Assert-UpdatePath $item.Dest
+            if ($item.Backup) {
+                Install-UpdateFile $item.Backup $item.Dest ([IO.File]::Exists($item.Dest))
+                if ((Get-FileHash -LiteralPath $item.Dest).Hash -ne (Get-FileHash -LiteralPath $item.Backup).Hash) {
+                    throw 'Restored content does not match backup'
+                }
+            } else {
+                [IO.File]::Delete($item.Dest)
             }
-            Start-UpdatedClient
-        } catch { Write-UpdateLog "Rollback relaunch failed: $($_.Exception.Message)" }
+        } catch {
+            $errors.Add("$($item.Dest): $($_.Exception.Message)")
+        }
+    }
+    if ($errors.Count -eq 0) {
+        try { [IO.File]::Delete($recoveryPath) } catch { $errors.Add($_.Exception.Message) }
+    }
+    if ($errors.Count -gt 0) {
+        Write-UpdateLog "Rollback incomplete: $($errors -join ' | '). Backup: $backupDir"
+        Show-Alert "更新失败，未能完成回滚。已停止启动，请先从备份恢复并检查日志。`n备份：$backupDir`n日志：$LogPath"
+        exit 12
+    }
+    Write-UpdateLog "Rollback completed ($($changed.Count) change(s) reverted). Failed manifest: $failedManifest"
+    Show-Alert "应用 BaoMiHua+ v$($pending.TargetVersion) 更新失败，已自动回滚到旧版本。`n`n原因：$errMsg`n详情日志：$LogPath" 'BaoMiHua+ 更新失败（已回滚）' 'Error'
+    if ($Relaunch) {
+        try { Start-UpdatedClient } catch { Write-UpdateLog "Rollback relaunch failed: $($_.Exception.Message)" }
     }
     exit 10
 }
+
+# Cleanup never rolls back a committed update. Keep failed backups for diagnosis.
+try {
+    $oldBackups = Get-ChildItem -LiteralPath $BackupRoot -Directory |
+        Where-Object { $_.Name -match '^\d{8}-\d{6}-\d{3}-[0-9a-f]{8}$' -and
+            [IO.File]::Exists((Join-Path $_.FullName 'installed_update.json')) } |
+        Sort-Object Name -Descending | Select-Object -Skip 3
+    foreach ($ob in $oldBackups) {
+        Assert-UpdatePath $ob.FullName
+        $null = Get-UpdateFiles $ob.FullName
+        Remove-Item -LiteralPath $ob.FullName -Recurse -Force
+    }
+    Assert-UpdatePath $payloadDir
+    $null = Get-UpdateFiles $payloadDir
+    Remove-Item -LiteralPath $payloadDir -Recurse -Force
+} catch { Write-UpdateLog "Cleanup deferred: $($_.Exception.Message)" }
 
 # A launcher error does not invalidate a successfully installed package.
 if ($Relaunch) {

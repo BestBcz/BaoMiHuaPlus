@@ -68,6 +68,10 @@ public sealed class ModConfig
 
     private static ModConfig? _current;
     private static readonly object _lock = new();
+    private static readonly JsonSerializerOptions WriteOptions = new() { WriteIndented = true };
+    private string _configPath = ConfigPath;
+    private bool _writeBlocked;
+    internal string? SaveWarning { get; private set; }
     private static string? _originalTemp;
     private static string? _originalTmp;
 
@@ -78,7 +82,7 @@ public sealed class ModConfig
             if (_current != null) return _current;
             lock (_lock)
             {
-                _current ??= Load();
+                _current ??= Load(ConfigPath);
                 return _current;
             }
         }
@@ -98,30 +102,49 @@ public sealed class ModConfig
         return Path.Combine(dir, "ImgCache");
     }
 
-    private static ModConfig Load()
+    internal static ModConfig Load(string path)
     {
+        var fallback = new ModConfig { _configPath = path };
         try
         {
-            Directory.CreateDirectory(ModRootDir);
-            if (File.Exists(ConfigPath))
+            Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(path))!);
+            // File.Exists also returns false on access errors. Only create a new
+            // config if the file really is missing, and never replace a concurrent one.
+            string json;
+            try { json = File.ReadAllText(path); }
+            catch (FileNotFoundException)
             {
-                var json = File.ReadAllText(ConfigPath);
-                var cfg = JsonSerializer.Deserialize<ModConfig>(json);
-                if (cfg != null)
-                {
-                    cfg.Sanitize();
-                    return cfg;
-                }
+                fallback.WriteConfig(overwrite: false);
+                return fallback;
+            }
+
+            try
+            {
+                var cfg = JsonSerializer.Deserialize<ModConfig>(json) ?? throw new JsonException("Null config");
+                cfg._configPath = path;
+                cfg.Sanitize();
+                return cfg;
+            }
+            catch (JsonException)
+            {
+                // Keep the original untouched until the user explicitly saves a setting.
+                // Reuse an existing backup only if its contents are identical.
+                var backup = $"{path}.corrupt.{File.GetLastWriteTimeUtc(path):yyyyMMdd-HHmmss-fffffff}.bak";
+                if (!File.Exists(backup)) File.Copy(path, backup);
+                else if (!File.ReadAllBytes(path).AsSpan().SequenceEqual(File.ReadAllBytes(backup)))
+                    throw new IOException("Existing config backup differs from the original.");
+                fallback.SaveWarning = $"config.json 格式无效，暂用默认设置。原文件已备份为 {Path.GetFileName(backup)}。保存设置会替换原文件。";
+                ModLog.Warn(fallback.SaveWarning);
             }
         }
         catch (Exception ex)
         {
-            ModLog.Error("Failed to load config.json", ex);
+            // An unreadable file may contain valid settings. Never overwrite it with defaults.
+            fallback._writeBlocked = true;
+            fallback.SaveWarning = "无法读取或备份 config.json，暂用默认设置。本次修改不会写入磁盘。请检查文件权限和占用情况后重启。";
+            ModLog.Error("Failed to read or back up config.json", ex);
         }
-
-        var def = new ModConfig();
-        def.Save();
-        return def;
+        return fallback;
     }
 
     public void Sanitize()
@@ -141,18 +164,34 @@ public sealed class ModConfig
         }
     }
 
-    public void Save()
+    public void Save() => TrySave();
+
+    internal bool TrySave() => WriteConfig(overwrite: true);
+
+    private bool WriteConfig(bool overwrite)
     {
-        try
+        lock (_lock)
         {
             Sanitize();
-            Directory.CreateDirectory(ModRootDir);
-            var json = JsonSerializer.Serialize(this, new JsonSerializerOptions { WriteIndented = true });
-            File.WriteAllText(ConfigPath, json);
-        }
-        catch (Exception ex)
-        {
-            ModLog.Error("Failed to save config.json", ex);
+            if (_writeBlocked) return false;
+
+            var temp = $"{_configPath}.{Guid.NewGuid():N}.tmp";
+            try
+            {
+                Directory.CreateDirectory(Path.GetDirectoryName(Path.GetFullPath(_configPath))!);
+                using (var stream = new FileStream(temp, FileMode.CreateNew, FileAccess.Write, FileShare.None))
+                    JsonSerializer.Serialize(stream, this, WriteOptions);
+                File.Move(temp, _configPath, overwrite);
+                SaveWarning = null;
+                return true;
+            }
+            catch (Exception ex)
+            {
+                SaveWarning = "未能保存 config.json。请检查磁盘空间、文件占用和目录写入权限后重试。";
+                ModLog.Error("Failed to save config.json", ex);
+                try { File.Delete(temp); } catch { }
+                return false;
+            }
         }
     }
 

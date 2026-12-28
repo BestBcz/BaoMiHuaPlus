@@ -24,7 +24,7 @@ internal static partial class Program
         File.WriteAllText(Path.Combine(payload, "dist", "BaoMiHuaPlus.dll"), "new");
         File.WriteAllText(pending, JsonSerializer.Serialize(new { PayloadDir = payload, TargetVersion = "1.3.2" }));
         bool rejected = false;
-        try { await UpdateService.StartRunnerAsync(root, runner, 0, host, true); }
+        try { await UpdateService.StartRunnerAsync(root, runner, 0, host, true, quiet: true); }
         catch (InvalidOperationException) { rejected = true; }
         Check(rejected && File.ReadAllText(dll) == "old" && File.Exists(pending), "updater fails before exit on missing launcher");
 
@@ -42,7 +42,7 @@ internal static partial class Program
             { UseShellExecute = false, CreateNoWindow = true, RedirectStandardInput = true })!;
         try
         {
-            await UpdateService.StartRunnerAsync(root, runner, dummy.Id, host, true);
+            await UpdateService.StartRunnerAsync(root, runner, dummy.Id, host, true, quiet: true);
             Check(File.ReadAllText(dll) == "old" && !dummy.HasExited, "updater ready before host closes");
         }
         finally { dummy.StandardInput.Close(); }

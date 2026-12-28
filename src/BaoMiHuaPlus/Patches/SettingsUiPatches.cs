@@ -278,6 +278,31 @@ public static class SettingsUiPatches
         // --- Expander Body ---
         var body = new StackPanel { Spacing = 14, HorizontalAlignment = HorizontalAlignment.Stretch };
 
+        var configWarning = new InfoBar
+        {
+            IsClosable = false,
+            Severity = InfoBarSeverity.Warning,
+            HorizontalAlignment = HorizontalAlignment.Stretch
+        };
+        body.Children.Add(configWarning);
+        void RefreshConfigWarning()
+        {
+            var warning = cfg.SaveWarning;
+            configWarning.Message = warning ?? string.Empty;
+            configWarning.Visibility = warning == null ? Visibility.Collapsed : Visibility.Visible;
+            configWarning.IsOpen = warning != null;
+        }
+        RefreshConfigWarning();
+        expander.Expanding += (_, _) => RefreshConfigWarning();
+
+        bool SaveSettings()
+        {
+            bool saved = cfg.TrySave();
+            RefreshConfigWarning();
+            if (!saved && configWarning.IsLoaded) configWarning.StartBringIntoView();
+            return saved;
+        }
+
         try
         {
             body.Children.Add(ThemeUiHelper.CreateSelector(page.ViewModel, App.GetService<IThemeSelectorService>()));
@@ -454,6 +479,16 @@ public static class SettingsUiPatches
                 updateStatusInfoBar.Visibility = Visibility.Visible;
                 updateStatusInfoBar.IsOpen = true;
             }
+            else if (snap.Status == UpdateStatusKind.Error || snap.Status == UpdateStatusKind.RateLimited)
+            {
+                updateStatusInfoBar.Severity = InfoBarSeverity.Warning;
+                updateStatusInfoBar.Title = snap.Status == UpdateStatusKind.RateLimited ? "GitHub 暂时限流" : "更新检查未完成";
+                updateStatusInfoBar.Message = string.IsNullOrEmpty(snap.ErrorMessage) ? snap.StatusMessage : snap.ErrorMessage;
+                updateActionRow.Visibility = Visibility.Collapsed;
+                updateProgressBar.Visibility = Visibility.Collapsed;
+                updateStatusInfoBar.Visibility = Visibility.Visible;
+                updateStatusInfoBar.IsOpen = true;
+            }
             else if (snap.PatchDegraded || !snap.CurrentSupportsBaoMiHua)
             {
                 updateStatusInfoBar.Severity = InfoBarSeverity.Warning;
@@ -461,16 +496,6 @@ public static class SettingsUiPatches
                     ? $"检测到补丁未完全生效（{snap.FailedPatchList}）"
                     : $"爆米花版本 v{snap.CurrentBaoMiHuaShortVersion} 超出当前插件已验证范围";
                 updateStatusInfoBar.Message = "当前暂未检测到更新的插件版本，建议关注 GitHub Releases 获取适配更新。";
-                updateActionRow.Visibility = Visibility.Collapsed;
-                updateProgressBar.Visibility = Visibility.Collapsed;
-                updateStatusInfoBar.Visibility = Visibility.Visible;
-                updateStatusInfoBar.IsOpen = true;
-            }
-            else if (snap.Status == UpdateStatusKind.Error || snap.Status == UpdateStatusKind.RateLimited)
-            {
-                updateStatusInfoBar.Severity = InfoBarSeverity.Warning;
-                updateStatusInfoBar.Title = snap.Status == UpdateStatusKind.RateLimited ? "GitHub 暂时限流" : "更新检查未完成";
-                updateStatusInfoBar.Message = string.IsNullOrEmpty(snap.ErrorMessage) ? snap.StatusMessage : snap.ErrorMessage;
                 updateActionRow.Visibility = Visibility.Collapsed;
                 updateProgressBar.Visibility = Visibility.Collapsed;
                 updateStatusInfoBar.Visibility = Visibility.Visible;
@@ -597,7 +622,7 @@ public static class SettingsUiPatches
             "启动时后台自动检查更新",
             "每 12 小时静默检查一次不卡启动；检测到爆米花客户端升级或补丁异常时会立即检查。",
             cfg.AutoCheckUpdates,
-            v => { cfg.AutoCheckUpdates = v; cfg.Save(); }));
+            v => { cfg.AutoCheckUpdates = v; SaveSettings(); }));
 
         var mirrorRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
         var mirrorBox = new TextBox
@@ -607,10 +632,20 @@ public static class SettingsUiPatches
             Width = 380
         };
         var mirrorSaveBtn = new Button { Content = "保存镜像" };
+        mirrorBox.TextChanged += (_, _) =>
+        {
+            if (mirrorBox.Text != cfg.UpdateMirrorPrefix) mirrorSaveBtn.Content = "保存镜像";
+        };
         mirrorSaveBtn.Click += (_, _) =>
         {
+            var previous = cfg.UpdateMirrorPrefix;
             cfg.UpdateMirrorPrefix = mirrorBox.Text?.Trim() ?? string.Empty;
-            cfg.Save();
+            if (!SaveSettings())
+            {
+                cfg.UpdateMirrorPrefix = previous;
+                mirrorSaveBtn.Content = "保存失败，重试";
+                return;
+            }
             mirrorBox.Text = cfg.UpdateMirrorPrefix;
             mirrorSaveBtn.Content = string.IsNullOrEmpty(cfg.UpdateMirrorPrefix) ? "已恢复直连" : "已保存";
         };
@@ -748,28 +783,29 @@ public static class SettingsUiPatches
 
         var dirButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
 
+        void ChangeCacheDirectory(string directory)
+        {
+            var previous = cfg.CacheDirectory;
+            cfg.CacheDirectory = directory;
+            if (!SaveSettings())
+            {
+                cfg.CacheDirectory = previous;
+                diskUsageText.Text = "未能保存设置，缓存目录保持不变。";
+                return;
+            }
+            CachePathPatches.ApplyAllCachePaths(rescanImgCache: true);
+            RefreshDirLabels();
+        }
         var btnChoose = new Button { Content = "选择文件夹..." };
         btnChoose.Click += (_, _) =>
         {
             nint hwnd = App.MainWindow != null ? WindowNative.GetWindowHandle(App.MainWindow) : IntPtr.Zero;
             var picked = FolderDialogHelper.PickFolder(hwnd, "选择 BaoMiHua+ 缓存目录", cfg.CacheDirectory);
-            if (!string.IsNullOrEmpty(picked))
-            {
-                cfg.CacheDirectory = picked;
-                cfg.Save();
-                CachePathPatches.ApplyAllCachePaths(rescanImgCache: true);
-                RefreshDirLabels();
-            }
+            if (!string.IsNullOrEmpty(picked)) ChangeCacheDirectory(picked);
         };
 
         var btnReset = new Button { Content = "恢复默认 (C 盘)" };
-        btnReset.Click += (_, _) =>
-        {
-            cfg.CacheDirectory = string.Empty;
-            cfg.Save();
-            CachePathPatches.ApplyAllCachePaths(rescanImgCache: true);
-            RefreshDirLabels();
-        };
+        btnReset.Click += (_, _) => ChangeCacheDirectory(string.Empty);
 
         var btnOpen = new Button { Content = "打开目录" };
         btnOpen.Click += (_, _) =>
@@ -864,16 +900,17 @@ public static class SettingsUiPatches
         void UpdateCustom(Action change)
         {
             if (updatingPolicy || cfg.PlaybackPreset != BufferPreset.Custom) return;
+            var previous = cfg.Buffer;
             change();
-            cfg.Save();
+            if (cfg.Buffer != previous) SaveSettings();
             RefreshPolicy();
         }
         RefreshPolicy();
         presetBox.SelectionChanged += (_, _) =>
         {
-            if (presetBox.SelectedIndex < 0) return;
+            if (presetBox.SelectedIndex < 0 || presetBox.SelectedIndex == (int)cfg.PlaybackPreset) return;
             cfg.PlaybackPreset = (BufferPreset)presetBox.SelectedIndex;
-            cfg.Save();
+            SaveSettings();
             RefreshPolicy();
         };
         minBox.ValueChanged += (_, args) =>
@@ -909,16 +946,16 @@ public static class SettingsUiPatches
         body.Children.Add(MakeToggleRow(
             "极速快进响应",
             "单次跳转跳过 60 毫秒防抖，连续操作仍合并处理。缓冲阈值由播放策略控制。",
-            cfg.FastSeekMode, v => { cfg.FastSeekMode = v; cfg.Save(); }));
+            cfg.FastSeekMode, v => { cfg.FastSeekMode = v; SaveSettings(); }));
 
         var poolBox = new ComboBox { Header = "百度网盘多连接流池", MinWidth = 185 };
         foreach (string label in BufferPolicy.PoolNames) poolBox.Items.Add(label);
         poolBox.SelectedIndex = (int)cfg.Pool;
         poolBox.SelectionChanged += (_, _) =>
         {
-            if (poolBox.SelectedIndex < 0) return;
+            if (poolBox.SelectedIndex < 0 || poolBox.SelectedIndex == (int)cfg.Pool) return;
             cfg.BaiduStreamPoolMode = (PoolMode)poolBox.SelectedIndex;
-            cfg.Save();
+            SaveSettings();
             RefreshHeaderSummary();
         };
         body.Children.Add(poolBox);
@@ -930,19 +967,19 @@ public static class SettingsUiPatches
         body.Children.Add(MakeToggleRow(
             "合并百度网盘字幕请求（实验性）",
             "同一次起播中共享重复查询的字幕列表，失败后允许重新获取。默认关闭。",
-            cfg.MergeBaiduSubtitleRequests, v => { cfg.MergeBaiduSubtitleRequests = v; cfg.Save(); }));
+            cfg.MergeBaiduSubtitleRequests, v => { cfg.MergeBaiduSubtitleRequests = v; SaveSettings(); }));
 
         body.Children.Add(MakeToggleRow(
             "进度条显示多段缓存",
             "浅灰线标出本次播放观测到的缓冲区间，跳转后保留历史片段。区间为估算值，实际缓存可能已被回收。",
             cfg.ShowBufferBarOnSeekBar,
-            v => { cfg.ShowBufferBarOnSeekBar = v; cfg.Save(); }));
+            v => { cfg.ShowBufferBarOnSeekBar = v; SaveSettings(); }));
 
         body.Children.Add(MakeToggleRow(
             "播放时默认展开内置状态监控浮层",
             "显示网速、缓冲秒数、内核磁盘缓存命中与码率。无论开关与否，播放时随时可按 F9 或 Ctrl+Shift+D 切换。",
             cfg.AutoShowStatsHud,
-            v => { cfg.AutoShowStatsHud = v; cfg.Save(); }));
+            v => { cfg.AutoShowStatsHud = v; SaveSettings(); }));
 
         var posterDescTb = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap };
         posterDescTb.Opacity = 0.78;
@@ -998,7 +1035,12 @@ public static class SettingsUiPatches
             MinWidth = 0,
             VerticalAlignment = VerticalAlignment.Center
         };
-        posterToggle.Toggled += (_, _) => { cfg.FixPosterWall = posterToggle.IsOn; cfg.Save(); };
+        posterToggle.Toggled += (_, _) =>
+        {
+            if (cfg.FixPosterWall == posterToggle.IsOn) return;
+            cfg.FixPosterWall = posterToggle.IsOn;
+            SaveSettings();
+        };
         Grid.SetColumn(posterToggle, 1);
         posterRow.Children.Add(posterLeft);
         posterRow.Children.Add(posterToggle);
@@ -1008,7 +1050,7 @@ public static class SettingsUiPatches
             "详情页演员点击查看关联作品",
             "点击电影/剧集详情页中的演员或导演头像，弹出库内关联作品与可选 TMDB 完整作品列表。",
             cfg.EnableActorFilmography,
-            v => { cfg.EnableActorFilmography = v; cfg.Save(); }));
+            v => { cfg.EnableActorFilmography = v; SaveSettings(); }));
 
         body.Children.Add(MakeDivider(dividerBrush));
 
@@ -1059,10 +1101,17 @@ public static class SettingsUiPatches
             Width = 380
         };
         var tmdbSaveBtn = new Button { Content = "保存 Key" };
+        tmdbKeyBox.TextChanged += (_, _) => tmdbSaveBtn.Content = "保存 Key";
         tmdbSaveBtn.Click += (_, _) =>
         {
+            var previous = cfg.TmdbApiKey;
             cfg.TmdbApiKey = tmdbKeyBox.Text?.Trim() ?? string.Empty;
-            cfg.Save();
+            if (!SaveSettings())
+            {
+                cfg.TmdbApiKey = previous;
+                tmdbSaveBtn.Content = "保存失败，重试";
+                return;
+            }
             tmdbSaveBtn.Content = string.IsNullOrEmpty(cfg.TmdbApiKey) ? "已清空" : "已保存";
         };
         tmdbRow.Children.Add(tmdbKeyBox);
@@ -1250,7 +1299,13 @@ public static class SettingsUiPatches
             MinWidth = 0,
             VerticalAlignment = VerticalAlignment.Center
         };
-        toggle.Toggled += (_, _) => onChanged(toggle.IsOn);
+        bool lastValue = initial;
+        toggle.Toggled += (_, _) =>
+        {
+            if (lastValue == toggle.IsOn) return;
+            lastValue = toggle.IsOn;
+            onChanged(lastValue);
+        };
         Grid.SetColumn(toggle, 1);
 
         grid.Children.Add(left);

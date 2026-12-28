@@ -119,6 +119,8 @@ public static class UpdateService
     private static readonly TimeSpan CheckCooldown = TimeSpan.FromHours(12);
     private static readonly TimeSpan UninstallableCooldown = TimeSpan.FromMinutes(15);
     private static readonly TimeSpan RateLimitBackoff = TimeSpan.FromHours(1);
+    // Also bound response body reads after ResponseHeadersRead and mirror fallbacks.
+    private static readonly TimeSpan CheckTimeout = TimeSpan.FromMinutes(1);
     private const long MaxManifestBytes = 64 * 1024;
     private const long MaxChecksumBytes = 4 * 1024;
     private const long MaxPackageBytes = 64L * 1024 * 1024;
@@ -152,7 +154,7 @@ public static class UpdateService
 
     private static int _startupCheckScheduled;
     private static int _fallbackAlertShown;
-    private static UpdateCheckSnapshot _lastSnapshot = BuildSnapshotFromState(LoadState(), UpdateStatusKind.Idle, fromCache: true, baoMiHuaUpgraded: false);
+    private static volatile UpdateCheckSnapshot _lastSnapshot = BuildSnapshotFromState(LoadState(), UpdateStatusKind.Idle, fromCache: true, baoMiHuaUpgraded: false);
 
     public static event Action<UpdateCheckSnapshot>? StateChanged;
 
@@ -235,12 +237,19 @@ public static class UpdateService
         });
     }
 
-    public static async Task<UpdateCheckSnapshot> CheckForUpdatesAsync(
+    public static Task<UpdateCheckSnapshot> CheckForUpdatesAsync(
         bool force = false,
         bool isStartupAuto = false,
         CancellationToken ct = default)
+        => CheckForUpdatesCoreAsync(FetchLatestReleaseAsync, force, isStartupAuto, ct);
+
+    internal static async Task<UpdateCheckSnapshot> CheckForUpdatesCoreAsync(
+        Func<CancellationToken, Task<FetchResult>> fetchLatest,
+        bool force, bool isStartupAuto, CancellationToken ct)
     {
+        // A cancelled waiter never owned the check or its UI state.
         await CheckGate.WaitAsync(ct);
+        var previous = CurrentSnapshot;
         try
         {
             var state = LoadState();
@@ -280,7 +289,11 @@ public static class UpdateService
             ModLog.Info($"UpdateService: checking updates (force={force}, auto={isStartupAuto}, hostUpgraded={baoMiHuaUpgraded}, patchDegraded={patchDegraded}, host={fullVer})");
             PublishSnapshot(BuildSnapshotFromState(state, UpdateStatusKind.Checking, fromCache: false, baoMiHuaUpgraded: baoMiHuaUpgraded, statusMsg: "正在检查更新..."));
 
-            var fetchRes = await FetchLatestReleaseAsync(ct);
+            using var deadline = CancellationTokenSource.CreateLinkedTokenSource(ct);
+            deadline.CancelAfter(CheckTimeout);
+            deadline.Token.ThrowIfCancellationRequested();
+            var fetchRes = await fetchLatest(deadline.Token);
+            deadline.Token.ThrowIfCancellationRequested();
 
             if (fetchRes.Kind == UpdateStatusKind.Available || fetchRes.Kind == UpdateStatusKind.Current)
             {
@@ -325,9 +338,22 @@ public static class UpdateService
             PublishSnapshot(errSnap);
             return errSnap;
         }
+        catch (OperationCanceledException) when (ct.IsCancellationRequested)
+        {
+            // Do not undo a dismissal or a completed download published during the check.
+            var current = CurrentSnapshot;
+            if (current.Status != UpdateStatusKind.Checking) return current;
+            PublishSnapshot(previous);
+            return previous;
+        }
         catch (OperationCanceledException)
         {
-            return _lastSnapshot;
+            ModLog.Warn("UpdateService: update check timed out");
+            var snap = BuildSnapshotFromState(LoadState(), UpdateStatusKind.Error, fromCache: false,
+                baoMiHuaUpgraded: CurrentSnapshot.BaoMiHuaUpgraded,
+                errorMsg: "检查更新超时，请检查网络或代理设置后重试。");
+            PublishSnapshot(snap);
+            return snap;
         }
         catch (Exception ex)
         {
@@ -548,7 +574,7 @@ public static class UpdateService
 
     private static int _updaterStarting;
 
-    internal static async Task StartRunnerAsync(string modRoot, string runner, int pid, string hostExe, bool relaunch)
+    internal static async Task StartRunnerAsync(string modRoot, string runner, int pid, string hostExe, bool relaunch, bool quiet = false)
     {
         // Pass Unicode arguments directly. WScript decodes BOM-less VBS as the system ANSI code page.
         string psExe = Path.Combine(Environment.SystemDirectory, "WindowsPowerShell", "v1.0", "powershell.exe");
@@ -567,6 +593,7 @@ public static class UpdateService
             "-WaitPid", pid.ToString(), "-HostExe", hostExe, "-ReadyEvent", eventName })
             psi.ArgumentList.Add(arg);
         if (relaunch) psi.ArgumentList.Add("-Relaunch");
+        if (quiet) psi.ArgumentList.Add("-Quiet");
         using var child = Process.Start(psi) ?? throw new InvalidOperationException("无法启动后台更新程序。");
         var timeout = Stopwatch.StartNew();
         while (!ready.WaitOne(0))
@@ -711,7 +738,7 @@ public static class UpdateService
         }
     }
 
-    private sealed record FetchResult(UpdateStatusKind Kind, LatestReleaseInfo? Release, string? Error);
+    internal sealed record FetchResult(UpdateStatusKind Kind, LatestReleaseInfo? Release, string? Error);
 
     private static async Task<FetchResult> FetchLatestReleaseAsync(CancellationToken ct)
     {
@@ -932,6 +959,7 @@ public static class UpdateService
 
             return new FetchResult(isNewer ? UpdateStatusKind.Available : UpdateStatusKind.Current, info, null);
         }
+        catch (OperationCanceledException) { throw; }
         catch
         {
             return null;
@@ -960,6 +988,7 @@ public static class UpdateService
                 if (string.IsNullOrWhiteSpace(text)) continue;
                 return JsonSerializer.Deserialize<RemoteUpdateManifest>(text, JsonOpts);
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch { }
         }
         return null;
@@ -990,6 +1019,7 @@ public static class UpdateService
                     }
                 }
             }
+            catch (OperationCanceledException) when (ct.IsCancellationRequested) { throw; }
             catch { }
         }
         return null;

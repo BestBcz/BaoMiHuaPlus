@@ -11,6 +11,8 @@ release_stage_tmp_*/
 
 # User runtime state & private data
 config.json
+config.json.*.tmp
+config.json.corrupt.*.bak
 actor_index.json
 baomihua_path.txt
 update_state.json
