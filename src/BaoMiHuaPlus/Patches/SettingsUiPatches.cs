@@ -290,9 +290,26 @@ public static class SettingsUiPatches
             return saved;
         }
 
+        var toolbar = new Grid { ColumnSpacing = 16, RowSpacing = 8 };
+        toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        toolbar.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        toolbar.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        body.Children.Add(toolbar);
         try
         {
-            body.Children.Add(ThemeUiHelper.CreateSelector(page.ViewModel, App.GetService<IThemeSelectorService>()));
+            var themes = ThemeUiHelper.CreateSelector(page.ViewModel, App.GetService<IThemeSelectorService>());
+            Grid.SetColumn(themes, 1);
+            toolbar.Children.Add(themes);
+            toolbar.SizeChanged += (_, e) =>
+            {
+                if (e.NewSize.Width == e.PreviousSize.Width) return;
+                bool narrow = e.NewSize.Width < 470;
+                Grid.SetRow(themes, narrow ? 1 : 0);
+                Grid.SetColumn(themes, narrow ? 0 : 1);
+                Grid.SetColumnSpan(themes, narrow ? 2 : 1);
+                themes.HorizontalAlignment = narrow ? HorizontalAlignment.Stretch : HorizontalAlignment.Right;
+            };
 
             PatchHealthTracker.Record("theme", "外观主题", true);
         }
@@ -348,9 +365,10 @@ public static class SettingsUiPatches
         btnOpenRepo.Click += (_, _) => UpdateService.OpenReleasePage(UpdateService.CurrentSnapshot.Latest?.ReleaseUrl);
         var openLibrary = new Button { Content = "打开媒体库" };
         openLibrary.Click += async (_, _) => await LibraryDialog.ShowAsync(page);
+        if (accentButtonStyle != null) openLibrary.Style = accentButtonStyle;
         quickActions.Children.Add(openLibrary);
         quickActions.Children.Add(btnCheckUpdate);
-        body.Children.Add(quickActions);
+        toolbar.Children.Add(quickActions);
         updateSection.Children.Add(verMetaText);
         updateSection.Children.Add(btnOpenRepo);
 
@@ -807,8 +825,10 @@ public static class SettingsUiPatches
         // ============================================================
         // 4. Playback Pre-Buffer Policy
         // ============================================================
-        var bufSection = new StackPanel { Spacing = 8 };
-        var presetBox = new ComboBox { Header = "播放策略", MinWidth = 185 };
+        var bufSection = new StackPanel { Spacing = 14 };
+        var presetBox = new ComboBox { MinWidth = 132, VerticalAlignment = VerticalAlignment.Center };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(presetBox, "播放策略");
+        var editBuffer = new Button { Content = "调整参数" };
         foreach (string label in BufferPolicy.Names) presetBox.Items.Add(label);
         presetBox.SelectedIndex = (int)cfg.PlaybackPreset;
         var maxBufLabel = new TextBlock { FontSize = 14, FontWeight = FontWeights.Medium };
@@ -838,7 +858,7 @@ public static class SettingsUiPatches
             resumeBox.Value = policy.Resume;
             maxBufSlider.Value = policy.Max;
             maxBufLabel.Text = FormatMaxBufLabel(policy.Max);
-            maxBufLabel.Visibility = maxBufSlider.Visibility = threshRow.Visibility =
+            editBuffer.Visibility =
                 cfg.PlaybackPreset == BufferPreset.Custom ? Visibility.Visible : Visibility.Collapsed;
             updatingPolicy = false;
             RefreshHeaderSummary();
@@ -875,17 +895,23 @@ public static class SettingsUiPatches
         Grid.SetColumn(resumeBox, 1);
         threshRow.Children.Add(minBox);
         threshRow.Children.Add(resumeBox);
-        var bufHint = new TextBlock
+        var custom = new StackPanel { Spacing = 8, Width = 260 };
+        custom.Children.Add(maxBufLabel);
+        custom.Children.Add(maxBufSlider);
+        custom.Children.Add(threshRow);
+        editBuffer.Flyout = new Flyout { Content = custom };
+        var strategy = new StackPanel { Spacing = 6 };
+        strategy.Children.Add(new TextBlock { Text = "播放策略", FontSize = 16, FontWeight = FontWeights.SemiBold });
+        var choices = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        choices.Children.Add(presetBox);
+        choices.Children.Add(editBuffer);
+        strategy.Children.Add(choices);
+        strategy.Children.Add(new TextBlock
         {
-            Text = "下次创建播放内核时生效。按 F9 查看当前参数。",
-            FontSize = 12, TextWrapping = TextWrapping.Wrap
-        };
-        bufHint.Opacity = 0.78;
-        bufSection.Children.Add(presetBox);
-        bufSection.Children.Add(maxBufLabel);
-        bufSection.Children.Add(maxBufSlider);
-        bufSection.Children.Add(threshRow);
-        bufSection.Children.Add(bufHint);
+            Text = "下次创建播放内核时生效。", FontSize = 12, Opacity = 0.78, TextWrapping = TextWrapping.Wrap
+        });
+        bufSection.Children.Add(strategy);
+        bufSection.Children.Add(MakeDivider(dividerBrush));
 
         // ============================================================
         // 5. Feature Toggles
@@ -1178,16 +1204,15 @@ public static class SettingsUiPatches
         footerRow.Children.Add(openModDirBtn);
         updateSection.Children.Add(footerRow);
 
-        // Keep the main actions and actionable alerts above the collapsed groups.
-        body.Children.Add(Group("播放与缓冲", "\uE768", bufSection));
-        body.Children.Add(Group("片头片尾", "\uE893", skipSection));
-        body.Children.Add(Group("海报墙", "\uEB9F", posterSection));
-        body.Children.Add(Group("演员作品", "\uE716", actorSection));
-        body.Children.Add(Group("百度网盘", "\uE753", cloudSection));
-        var cache = Group("缓存与清理", "\uE8B7", dirSection);
-        cache.Expanding += (_, _) => RefreshDirLabels();
-        body.Children.Add(cache);
-        body.Children.Add(Group("更新与启动", "\uE895", updateSection));
+        body.Children.Add(MakeDivider(dividerBrush));
+        body.Children.Add(SettingsNavigation.Create(dividerBrush,
+            new("播放与缓冲", "\uE768", bufSection),
+            new("片头片尾", "\uE893", skipSection),
+            new("海报墙", "\uEB9F", posterSection),
+            new("演员作品", "\uE716", actorSection),
+            new("百度网盘", "\uE753", cloudSection),
+            new("缓存与清理", "\uE8B7", dirSection, RefreshDirLabels),
+            new("更新与启动", "\uE895", updateSection)));
 
         expander.Content = body;
         container.Children.Add(expander);
@@ -1302,22 +1327,6 @@ public static class SettingsUiPatches
 
     private static string FormatMaxBufLabel(int sec)
         => $"最大提前缓冲时长：{sec} 秒（{sec / 60.0:F1} 分钟）";
-
-    private static Expander Group(string title, string glyph, StackPanel content)
-    {
-        var header = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12 };
-        header.Children.Add(new FontIcon { Glyph = glyph, FontSize = 16, Opacity = 0.85 });
-        header.Children.Add(new TextBlock { Text = title, VerticalAlignment = VerticalAlignment.Center });
-        var section = new Expander
-        {
-            Header = header, Content = content,
-            HorizontalAlignment = HorizontalAlignment.Stretch,
-            HorizontalContentAlignment = HorizontalAlignment.Stretch,
-            Padding = new Thickness(16, 12, 16, 16)
-        };
-        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(section, title);
-        return section;
-    }
 
     private static Grid ActionField(TextBox field, Button action)
     {

@@ -26,8 +26,7 @@ internal static class ThemeUiHelper
 
         var labels = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
         labels.Children.Add(new TextBlock { Text = "外观主题", FontSize = 14, FontWeight = FontWeights.Medium });
-        const string hint = "立即应用到客户端，下次启动沿用此选择。";
-        var status = new TextBlock { Text = hint, FontSize = 12, TextWrapping = TextWrapping.Wrap, Opacity = 0.78 };
+        var status = new TextBlock { Visibility = Visibility.Collapsed, MaxWidth = 135, FontSize = 12, TextWrapping = TextWrapping.Wrap, Opacity = 0.78 };
         labels.Children.Add(status);
         row.Children.Add(labels);
 
@@ -70,12 +69,13 @@ internal static class ThemeUiHelper
                 // Keep native bindings in sync and await the host's own persistence operation.
                 model.ElementTheme = theme;
                 await service.SetThemeAsync(theme);
-                status.Text = hint;
+                status.Visibility = Visibility.Collapsed;
             }
             catch (Exception ex)
             {
                 ModLog.Error("Theme switch failed", ex);
                 status.Text = "主题切换或保存失败，请重试。";
+                status.Visibility = Visibility.Visible;
             }
             finally
             {
