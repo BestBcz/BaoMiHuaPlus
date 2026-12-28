@@ -118,6 +118,7 @@ public sealed class ModConfig
             try { json = File.ReadAllText(path); }
             catch (FileNotFoundException)
             {
+                fallback.PosterWall = PosterWallSettings.ForNewInstall();
                 fallback.WriteConfig(overwrite: false);
                 return fallback;
             }

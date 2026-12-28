@@ -2,7 +2,6 @@ using System.ComponentModel;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using BaoMiHuaPlus.Services;
-using Filmly.Controls;
 using Filmly.Views;
 using HarmonyLib;
 using Microsoft.UI.Dispatching;
@@ -194,8 +193,9 @@ internal static class PosterLayoutPatches
                 _panel = panel;
             }
             var settings = ModConfig.Current.PosterWall;
+            // The wrap panel reports the width of realized columns. Feeding that
+            // value back into the next layout would shrink the grid while scrolling.
             double available = grid.ActualWidth - grid.Padding.Left - grid.Padding.Right;
-            if (panel.ActualWidth > 0) available = Math.Min(available, panel.ActualWidth);
             double gap = page.Resources.TryGetValue("GridViewItemMargin", out var raw) && raw is Thickness margin
                 ? margin.Left + margin.Right : 0;
             _nativeWidth ??= Width;
@@ -231,11 +231,10 @@ internal static class PosterLayoutPatches
             var current = new HashSet<FrameworkElement>();
             if (gap >= 0)
             {
-                foreach (var container in panel.Children.OfType<GridViewItem>())
+                foreach (var target in panel.Children.OfType<GridViewItem>())
                 {
-                    var poster = container.ContentTemplateRoot as FilmGridViewItem;
-                    FrameworkElement target = poster != null && (_margins.ContainsKey(poster) ||
-                        !poster.Margin.Equals(default(Thickness))) ? poster : container;
+                    // The template has a bottom-only caption margin. Horizontal
+                    // spacing belongs to the GridViewItem, including on reuse.
                     if (target.GetBindingExpression(FrameworkElement.MarginProperty) != null) continue;
                     current.Add(target);
                     if (!_margins.TryGetValue(target, out var entry))

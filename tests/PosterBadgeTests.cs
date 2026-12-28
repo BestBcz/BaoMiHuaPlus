@@ -49,7 +49,7 @@ internal static partial class Program
         };
         Check(PosterFacts.Describe(file) == "3840×1600 · 1.5 GiB · 01:30:00 · 平均总码率约 2.39 Mbps",
             "file hints include dimensions, size, time and the computed all-stream average rate");
-        var settings = new PosterWallSettings();
+        var settings = PosterWallSettings.ForNewInstall();
         var initial = PosterFacts.Key(file, settings, true, false);
         file.size++;
         Check(initial == PosterFacts.Key(file, settings, true, false) &&

@@ -30,6 +30,10 @@ internal static partial class Program
         settings.PosterWidth = settings.Columns = settings.Gap = 0;
         Check(Layout.Resolve(settings, 960, 168, 12) == new Layout.Plan(168, 0),
             "zero gap is distinct from native spacing and retains original width");
+        settings.ShowProgress = true;
+        Check(settings.WithDefaultLayout() is { Columns: 0, PosterWidth: 0, Gap: -1, ShowQuality: false,
+            ShowProgress: true, ShowFileInfo: false } && settings.Gap == 0,
+            "resetting layout preserves poster choices without changing the original settings");
         settings.Gap = -1;
         Check(Layout.Resolve(settings, 960, 168, 12) == null, "reset releases all layout overrides");
     }

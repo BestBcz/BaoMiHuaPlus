@@ -8,6 +8,7 @@ using Microsoft.UI.Dispatching;
 using Microsoft.UI.Text;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
+using Microsoft.UI.Xaml.Controls.Primitives;
 using Microsoft.UI.Xaml.Media;
 using Windows.UI;
 
@@ -16,6 +17,34 @@ namespace BaoMiHuaPlus.Patches;
 internal static class PosterBadgePatches
 {
     private static readonly ConditionalWeakTable<UserControl, Card> Live = new();
+    private static readonly ConditionalWeakTable<ListViewBase, object> Watched = new();
+
+    // Some compiled templates bind straight to the item and leave DataContext
+    // and Content empty. The container mapping is valid even in those grids.
+    private static ImageFileInfo? CurrentItem(UserControl view)
+    {
+        for (DependencyObject? parent = view; parent != null; parent = VisualTreeHelper.GetParent(parent))
+        {
+            if (parent is not SelectorItem slot) continue;
+            if (ItemsControl.ItemsControlFromItemContainer(slot) is not ListViewBase list) break;
+            if (!ReferenceEquals(slot.ContentTemplateRoot, view)) break;
+            Watched.GetValue(list, static owner =>
+            {
+                owner.ContainerContentChanging += ContainerChanged;
+                return new object();
+            });
+            return list.ItemFromContainer(slot) as ImageFileInfo;
+        }
+        return view.DataContext as ImageFileInfo;
+    }
+
+    private static void ContainerChanged(ListViewBase sender, ContainerContentChangingEventArgs args)
+    {
+        if (args.ItemContainer.ContentTemplateRoot is not UserControl view || !Live.TryGetValue(view, out var card)) return;
+        if (args.InRecycleQueue) card.Reset();
+        // The host can already have advanced Phase by registering its callback.
+        else card.Bind(args.Item as ImageFileInfo);
+    }
 
     internal static void Install(Harmony harmony)
     {
@@ -29,7 +58,7 @@ internal static class PosterBadgePatches
 
     internal static void Refresh()
     {
-        foreach (var pair in Live) pair.Value.Schedule();
+        foreach (var pair in Live) pair.Value.Refresh();
     }
 
     private static void AfterCreate(UserControl __instance)
@@ -87,12 +116,23 @@ internal static class PosterBadgePatches
         private PosterFacts.RenderKey? _last;
         private int _queued;
 
-        internal void Bind()
+        internal void Refresh()
         {
+            if (_dispatcher.HasThreadAccess) Bind();
+            else _dispatcher.TryEnqueue(() =>
+            {
+                if (Live.TryGetValue(view, out var card) && ReferenceEquals(card, this)) Bind();
+            });
+        }
+
+        internal void Bind(ImageFileInfo? incoming = null)
+        {
+            if (incoming != null && ReferenceEquals(incoming, _item)) { Schedule(); return; }
             Reset();
             try
             {
-                _item = view.DataContext as ImageFileInfo;
+                if (ModConfig.Current.PosterWall is { ShowQuality: false, ShowProgress: false, ShowFileInfo: false }) return;
+                _item = incoming ?? CurrentItem(view);
                 if (_item == null) return;
                 _item.PropertyChanged += OnChanged;
                 Schedule();
@@ -111,7 +151,7 @@ internal static class PosterBadgePatches
 
         internal void Schedule()
         {
-            if (Interlocked.Exchange(ref _queued, 1) != 0) return;
+            if (_item == null || Interlocked.Exchange(ref _queued, 1) != 0) return;
             if (!_dispatcher.TryEnqueue(DispatcherQueuePriority.Low, Render))
                 Interlocked.Exchange(ref _queued, 0);
         }
@@ -138,7 +178,7 @@ internal static class PosterBadgePatches
             {
                 // Resolve the current data again after dispatch. A recycled slot
                 // must not display the previous film's progress or tooltip.
-                if (_item == null || !view.IsLoaded || !ReferenceEquals(_item, view.DataContext)) return;
+                if (_item == null || !view.IsLoaded || !ReferenceEquals(_item, CurrentItem(view))) return;
                 var settings = ModConfig.Current.PosterWall;
                 var file = _item.Base_File_Info;
                 bool single = SingleFile(_item);

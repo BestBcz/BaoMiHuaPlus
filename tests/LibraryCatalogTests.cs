@@ -9,15 +9,47 @@ internal static partial class Program
     {
         // Isolated files, deterministic DTO boundaries, no signed-in or online sources.
         string path = Path.Combine(AppContext.BaseDirectory, "library-" + Guid.NewGuid().ToString("N") + ".json");
-        File.WriteAllText(path, """{"SmartSkip":{"Enabled":true},"FixPosterWall":false}""");
+        static bool AllOff(PosterWallSettings settings) => !settings.ShowQuality && !settings.ShowProgress && !settings.ShowFileInfo;
+        static bool AllOn(PosterWallSettings settings) => settings.ShowQuality && settings.ShowProgress && settings.ShowFileInfo;
+        Check(AllOn(ModConfig.Load(path).PosterWall) && AllOn(ModConfig.Load(path).PosterWall),
+            "first install enables the three poster features and persists the choice");
+        foreach (string legacy in new[] { "{}", """{"PosterWall":null}""", """{"PosterWall":{"Columns":4}}""" })
+        {
+            File.WriteAllText(path, legacy);
+            var old = ModConfig.Load(path);
+            Check(AllOff(old.PosterWall) && File.ReadAllText(path) == legacy && old.TrySave() && AllOff(ModConfig.Load(path).PosterWall),
+                "legacy poster info stays off before and after a save: " + legacy);
+        }
+        File.WriteAllText(path, """{"PosterWall":{"ShowFileInfo":true,"ShowQuality":false,"Gap":0}}""");
+        var mixed = ModConfig.Load(path);
+        Check(mixed.PosterWall is { ShowQuality: false, ShowProgress: false, ShowFileInfo: true, Gap: 0 },
+            "partial settings preserve explicit values and leave absent switches off");
+        mixed.PosterWall.ShowProgress = true;
+        Check(mixed.TrySave() && ModConfig.Load(path).PosterWall is { ShowQuality: false, ShowProgress: true, ShowFileInfo: true },
+            "upgraded users can opt into individual poster features");
+        var savedIntro = new SkipRule(5, 85, 0, 0);
+        var learned = new SkipSample(4, SkipPart.Intro, 10, 90);
+        File.WriteAllText(path, JsonSerializer.Serialize(new
+        {
+            FixPosterWall = false,
+            SmartSkip = new
+            {
+                Enabled = true, LearnSeries = true,
+                Rules = new Dictionary<string, SkipRule> { ["season:7:1"] = savedIntro },
+                History = new Dictionary<string, SkipSample[]> { ["season:7:2"] = [learned] }
+            }
+        }));
         var cfg = ModConfig.Load(path);
         Check(cfg.PosterWall is { Columns: 0, PosterWidth: 0, Gap: -1 } && cfg.SmartSkip.Enabled &&
-            !cfg.FixPosterWall && cfg.LibraryFavorites.Count == 0, "upgrade preserves prior playback and poster repair settings");
+            !cfg.FixPosterWall && AllOff(cfg.PosterWall) && cfg.LibraryFavorites.Count == 0, "upgrade preserves prior playback and poster repair settings");
         cfg.PosterWall = new() { Columns = 6, PosterWidth = 180, Gap = 12, ShowProgress = false };
         var favorite = LibraryFavorite.Parse("  周末 ", " 记录,记录，旅行、Lab,lab");
         Check(favorite.Folder == "周末" && favorite.Tags.SequenceEqual(["记录", "旅行", "Lab"]) &&
             cfg.TrySetFavorite("2:1", favorite), "local collections trim and deduplicate tags");
         cfg = ModConfig.Load(path);
+        Check(cfg.SmartSkip.LearnSeries && cfg.SmartSkip.GetRule("season:7:1") == savedIntro &&
+            cfg.SmartSkip.GetSamples("season:7:2").SequenceEqual([learned]),
+            "first favorite save after upgrade preserves earlier skip markers and learned samples");
         Check(cfg.PosterWall is { Columns: 6, PosterWidth: 180, Gap: 12, ShowProgress: false } &&
             cfg.Favorite("2:1")?.Tags.SequenceEqual(favorite.Tags) == true && cfg.Favorite("3:1") == null,
             "movie and series identities remain distinct across restarts");
