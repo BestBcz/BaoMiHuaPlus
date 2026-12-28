@@ -91,12 +91,12 @@ internal static partial class Program
             new NtHelperRecord.PlaybackSkipConfig { relative_begin = 20, relative_end = 30 }, 100));
         var clean = new SmartSkipSettings { Enabled = true, AutoSeries = true };
         var policy = new SmartSkipPolicy();
-        SkipDecision Poll(double position, long now, bool button = true)
+        SkipDecision Poll(double position, long now, bool button = true, bool seeking = false)
         {
             var native = SmartSkipResolver.ReadNative(service, position, 100);
             var offer = SmartSkipResolver.Resolve(clean, scope, position, 100, button && native != null, native);
             return policy.Tick(position, 100, offer?.Range, offer?.Automatic == true,
-                playing: true, seeking: false, now, native: offer?.Native == true);
+                playing: true, seeking, now, native: offer?.Native == true);
         }
         Check(!service.IsIntroTime(0.99) && service.IsIntroTime(1) &&
             !service.IsOutroTime(70.99, 100) && service.IsOutroTime(71, 100),
@@ -112,5 +112,21 @@ internal static partial class Program
         policy = new();
         for (int ms = 0; ms < 2000; ms += 250) Poll(69 + ms / 1000d, ms);
         Check(Poll(71, 2000).Countdown == 3, "native outro counts down at the first eligible second");
+        policy = new();
+        Poll(20, 0);
+        Poll(70.25, 250, seeking: true);
+        Poll(70.5, 500);
+        Poll(70.75, 750);
+        Check(Poll(71, 1000) == new SkipDecision(true, false, false, 0),
+            "seeking inside the first second of a native outro must not arm it");
+        policy = new();
+        policy.Rebind();
+        Poll(70.5, 0);
+        Poll(70.75, 250);
+        Check(Poll(71, 500) == new SkipDecision(true, false, false, 0),
+            "resuming inside the first second of a native outro stays manual");
+        policy = new();
+        for (int ms = 0; ms < 2500; ms += 250) Poll(69 + ms / 1000d, ms, button: false);
+        Check(Poll(71.5, 2500).Countdown == 3, "late native outro still recognizes a natural crossing");
     }
 }

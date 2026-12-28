@@ -23,8 +23,7 @@ internal sealed class SmartSkipPolicy
     private const int NativeGraceMs = 750;
     private readonly HashSet<SkipPart> _handled = [];
     private readonly Queue<(long At, double SeenBefore)> _unmarked = new(4);
-    private bool _playingFromStart;
-    private long? _firstSecondAt;
+    private double? _unmarkedFrom;
     private SkipRange? _active;
     private bool _canAuto;
     private long? _started;
@@ -61,24 +60,15 @@ internal sealed class SmartSkipPolicy
         if (!valid || !playing || seeking || jump || _undo.HasValue ||
             (!starting && elapsed >= StalledMs))
             ClearEntryEvidence();
-        else
+        else if (range == null && (starting || advancing))
         {
-            // The host cannot offer a zero-based intro until its clock reaches
-            // one second. Start the UI grace period then, even at slow speeds.
-            if (starting) _playingFromStart = true;
-            if (_playingFromStart && position >= 1) _firstSecondAt ??= nowMs;
-            if (range == null && (starting || advancing))
-            {
-                if (_unmarked.Count == 4) _unmarked.Dequeue();
-                _unmarked.Enqueue((nowMs, seen));
-            }
+            _unmarkedFrom ??= seen;
+            if (_unmarked.Count == 4) _unmarked.Dequeue();
+            _unmarked.Enqueue((nowMs, seen));
         }
         while (_unmarked.TryPeek(out var old) && nowMs - old.At > NativeGraceMs)
             _unmarked.Dequeue();
-        bool lateNative = native && range is { } marker &&
-            (marker is { Part: SkipPart.Intro, Start: 0 }
-                ? _playingFromStart && (!_firstSecondAt.HasValue || nowMs - _firstSecondAt.Value <= NativeGraceMs)
-                : _unmarked.TryPeek(out var sample) && sample.SeenBefore < marker.Start);
+        bool lateNative = native && range is { } marker && CrossedNativeMarker(marker, seen, advancing);
         if (range.HasValue) ClearEntryEvidence();
 
         if (_undo.HasValue || !valid || range is not { } part || !part.IsValid(duration) ||
@@ -145,11 +135,24 @@ internal sealed class SmartSkipPolicy
         return nowMs - _skippedAt < UndoMs ? target : null;
     }
 
+    private bool CrossedNativeMarker(SkipRange marker, double seen, bool advancing)
+    {
+        // Require uninterrupted playback from before the actual marker. Seeking
+        // or resuming in the first second of an outro must not count as entry.
+        if (_unmarkedFrom is not double from || from >= marker.Start) return false;
+
+        // 1.2.6 uses whole seconds: intro requires elapsed > 0, outro requires
+        // remaining < relative_end. Measure UI latency from eligibility, not
+        // from the marker. At half speed these can be two wall seconds apart.
+        double eligible = marker.Part == SkipPart.Intro ? Math.Max(1, marker.Start) : marker.Start + 1;
+        return (advancing && seen < eligible) ||
+            (_unmarked.TryPeek(out var sample) && sample.SeenBefore < eligible);
+    }
+
     private void ClearEntryEvidence()
     {
         _unmarked.Clear();
-        _playingFromStart = false;
-        _firstSecondAt = null;
+        _unmarkedFrom = null;
     }
 
     public void Suspend()
