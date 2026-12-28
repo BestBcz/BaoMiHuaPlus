@@ -82,12 +82,14 @@ internal static partial class Program
         PosterLayoutTests();
         LibraryAnalysisTests();
         await LibraryCatalogTests();
+        await LibraryPerformanceTests();
         TestPosterHandlers();
         await TestUpdateCheckRecovery();
         await TestUpdater();
         await TestThemes();
         TestPolicy();
         TestMetrics();
+        PlaybackRefreshTests();
         await TestPreparation();
         await TestsOnDisk();
         await TestPosters();

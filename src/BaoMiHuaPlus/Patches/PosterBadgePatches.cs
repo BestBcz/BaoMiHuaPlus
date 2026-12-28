@@ -84,6 +84,7 @@ internal static class PosterBadgePatches
         private Grid? _root;
         private Border? _badge;
         private ToolTip? _tip;
+        private PosterFacts.RenderKey? _last;
         private int _queued;
 
         internal void Bind()
@@ -117,6 +118,7 @@ internal static class PosterBadgePatches
 
         private void Clear()
         {
+            _last = null;
             try
             {
                 if (_root != null && _badge != null) _root.Children.Remove(_badge);
@@ -140,26 +142,51 @@ internal static class PosterBadgePatches
                 var settings = ModConfig.Current.PosterWall;
                 var file = _item.Base_File_Info;
                 bool single = SingleFile(_item);
-                string quality = settings.ShowQuality ? PosterFacts.Quality(file) : "";
-                string progress = settings.ShowProgress && single ? PosterFacts.Progress(file) : "";
-                string details = settings.ShowFileInfo ? PosterFacts.Describe(file) : "";
+                var root = view.Content as Grid ?? (view.Content as Border)?.Child as Grid;
+                var local = view.ReadLocalValue(ToolTipService.ToolTipProperty);
+                if (_tip != null && !ReferenceEquals(local, _tip))
+                {
+                    _tip = null;
+                    _last = null;
+                }
+                bool available = _tip != null || (local == DependencyProperty.UnsetValue &&
+                    ToolTipService.GetToolTip(view) == null);
+                var key = PosterFacts.Key(file, settings, single, available);
+                if (key == _last && ReferenceEquals(root, _root) &&
+                    (_badge == null || ReferenceEquals(_badge.Parent, root))) return;
+                string quality = key.Quality ? PosterFacts.Quality(file) : "";
+                string progress = key.Progress ? PosterFacts.Progress(file) : "";
+                string details = key.Details ? PosterFacts.Describe(file) : "";
                 if (details.Length > 0 && !single) details = "关联文件 · " + details;
                 if (quality.Length > 0 && !single) quality = "文件 " + quality;
                 string text = quality.Length == 0 ? progress : progress.Length > 0 ? $"{quality}\n{progress}" : quality;
-                if (text == ((_badge?.Child as TextBlock)?.Text ?? "") &&
-                    details == (_tip?.Content as string ?? "")) return;
-
-                Clear();
-                // Preserve any tooltip or binding supplied by the host.
-                if (details.Length > 0 && view.ReadLocalValue(ToolTipService.ToolTipProperty) == DependencyProperty.UnsetValue &&
-                    ToolTipService.GetToolTip(view) == null)
+                // A progress change should not tear down the existing controls.
+                // Never overwrite a tooltip or binding supplied by the host.
+                if (details.Length == 0 && _tip != null)
+                {
+                    view.ClearValue(ToolTipService.ToolTipProperty);
+                    _tip = null;
+                }
+                else if (details.Length > 0 && _tip == null)
                 {
                     _tip = new ToolTip { Content = details };
                     ToolTipService.SetToolTip(view, _tip);
                 }
-                if (text.Length == 0) return;
-                _root = view.Content as Grid ?? (view.Content as Border)?.Child as Grid;
-                if (_root == null) return;
+                else if (_tip != null && _tip.Content as string != details) _tip.Content = details;
+                _last = key;
+                if (_badge != null && (text.Length == 0 || !ReferenceEquals(root, _root) ||
+                    !ReferenceEquals(_badge.Parent, root)))
+                {
+                    _root?.Children.Remove(_badge);
+                    _badge = null;
+                }
+                _root = root;
+                if (_root == null || text.Length == 0) return;
+                if (_badge?.Child is TextBlock label)
+                {
+                    if (label.Text != text) label.Text = text;
+                    return;
+                }
                 _badge = new Border
                 {
                     IsHitTestVisible = false,

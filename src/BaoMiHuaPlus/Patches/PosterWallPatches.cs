@@ -31,7 +31,7 @@ public static class PosterWallPatches
     private static readonly object DownloadLock = new();
     private static CancellationTokenSource _directory = new();
     private static readonly Dictionary<string, InflightState> Inflight = new(StringComparer.OrdinalIgnoreCase);
-    private static readonly ConcurrentDictionary<string, FailedPosterEntry> FailedEntries = new(StringComparer.OrdinalIgnoreCase);
+    private static readonly FailureQueue FailedEntries = new(256);
     private static readonly ConcurrentDictionary<string, (long Size, DateTime Modified)> Verified = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, SemaphoreSlim> HostSemaphores = new(StringComparer.OrdinalIgnoreCase);
     private static readonly ConcurrentDictionary<string, int> DoubanMirrorScore = new(StringComparer.OrdinalIgnoreCase);
@@ -45,7 +45,7 @@ public static class PosterWallPatches
     private static readonly HttpClient DirectClient = CreatePosterHttpClient(useProxy: false);
 
     private static volatile bool _wicWebpUnavailable;
-    private static int _autoRetryScheduled;
+    private static CancellationToken? _autoRetryDirectory;
 
     private static long _statCacheHits;
     private static long _statDownloaded;
@@ -62,7 +62,7 @@ public static class PosterWallPatches
         public readonly List<Action> OnFail = new();
     }
 
-    private sealed class FailedPosterEntry
+    internal sealed class FailedPosterEntry
     {
         public required CancellationToken DirectoryToken { get; init; }
         public required string Url { get; init; }
@@ -70,8 +70,86 @@ public static class PosterWallPatches
         public IReadOnlyDictionary<string, string>? ExtraHeaders { get; init; }
         public string Host { get; init; } = string.Empty;
         public string LastReason { get; set; } = string.Empty;
-        public int AutoRetryPasses { get; set; }
+        public int AutoRetryPasses;
+        public bool Recovered;
         public readonly List<Action<string>> SuccessCallbacks = new();
+    }
+
+    // Writers already own DownloadLock. Keep reads independent of disk I/O under
+    // that lock. The ordered entries cap retained URLs, headers and UI callbacks.
+    internal sealed class FailureQueue(int limit)
+    {
+        private readonly LinkedList<FailedPosterEntry> _order = new();
+        private readonly Dictionary<string, LinkedListNode<FailedPosterEntry>> _paths = new(StringComparer.OrdinalIgnoreCase);
+        private string? _breakdown;
+
+        internal int Count { get { lock (_order) return _paths.Count; } }
+        internal FailedPosterEntry[] Snapshot() { lock (_order) return _order.ToArray(); }
+        internal FailedPosterEntry? Find(string path) { lock (_order) return _paths.GetValueOrDefault(path)?.Value; }
+
+        internal void Clear()
+        {
+            lock (_order)
+            {
+                foreach (var entry in _order) entry.SuccessCallbacks.Clear();
+                _paths.Clear();
+                _order.Clear();
+                _breakdown = "";
+            }
+        }
+
+        internal void Remember(FailedPosterEntry entry, Func<string, bool> inFlight)
+        {
+            lock (_order)
+            {
+                if (!_paths.TryGetValue(entry.CachePath, out var old) && _paths.Count >= limit)
+                {
+                    old = _order.First;
+                    while (old != null && inFlight(old.Value.CachePath)) old = old.Next;
+                    if (old == null) return; // Every existing entry is still being retried.
+                }
+                if (old != null)
+                {
+                    _order.Remove(old);
+                    _paths.Remove(old.Value.CachePath);
+                    if (old.Value != entry) old.Value.SuccessCallbacks.Clear();
+                }
+                _paths.Add(entry.CachePath, _order.AddLast(entry));
+                _breakdown = null;
+            }
+        }
+
+        internal FailedPosterEntry? Recover(string path)
+        {
+            lock (_order)
+            {
+                if (!_paths.Remove(path, out var node)) return null;
+                _order.Remove(node);
+                node.Value.Recovered = true;
+                _breakdown = null;
+                return node.Value;
+            }
+        }
+
+        internal void UpdateReason(FailedPosterEntry entry, string reason)
+        {
+            lock (_order)
+            {
+                entry.LastReason = reason;
+                _breakdown = null;
+            }
+        }
+
+        internal string Breakdown()
+        {
+            lock (_order)
+            {
+                return _breakdown ??= string.Join("，", _order
+                    .GroupBy(e => $"{e.Host}({e.LastReason})")
+                    .OrderByDescending(g => g.Count()).Take(3)
+                    .Select(g => $"{g.Key}×{g.Count()}"));
+            }
+        }
     }
 
     public static (long hits, long downloaded, long failed, long corruptDeleted) GetStats()
@@ -90,18 +168,7 @@ public static class PosterWallPatches
 
     public static int PendingFailedCount => FailedEntries.Count;
 
-    public static string GetFailureBreakdownText()
-    {
-        var snapshot = FailedEntries.Values.ToArray();
-        if (snapshot.Length == 0) return string.Empty;
-
-        var grouped = snapshot
-            .GroupBy(e => $"{e.Host}({e.LastReason})")
-            .OrderByDescending(g => g.Count())
-            .Take(3)
-            .Select(g => $"{g.Key}×{g.Count()}");
-        return string.Join("，", grouped);
-    }
+    public static string GetFailureBreakdownText() => FailedEntries.Breakdown();
 
     public static void Install(Harmony harmony)
     {
@@ -134,6 +201,7 @@ public static class PosterWallPatches
         {
             previous = _directory;
             _directory = new();
+            _autoRetryDirectory = null;
             Inflight.Clear();
             FailedEntries.Clear();
             Verified.Clear();
@@ -184,8 +252,8 @@ public static class PosterWallPatches
         Action<int, int, int>? onProgress = null,
         CancellationToken ct = default)
     {
-        var entries = FailedEntries.Values.ToList();
-        if (entries.Count == 0)
+        var directory = _directory.Token;
+        if (FailedEntries.Count == 0)
         {
             onProgress?.Invoke(0, 0, 0);
             return (0, 0, 0);
@@ -194,36 +262,32 @@ public static class PosterWallPatches
         await ManualRetryGate.WaitAsync(ct).ConfigureAwait(false);
         try
         {
-            entries = FailedEntries.Values.ToList();
-            int total = entries.Count;
+            var entries = FailedEntries.Snapshot().Where(e => e.DirectoryToken == directory).ToArray();
+            int total = entries.Length;
             int done = 0;
             int succeeded = 0;
 
             ModLog.Info($"[PosterFix] Manual retry started for {total} failed poster(s)...");
             onProgress?.Invoke(0, total, 0);
 
-            using var retryPool = new SemaphoreSlim(3, 3);
-            var tasks = entries.Select(async entry =>
+            await Parallel.ForEachAsync(entries, new ParallelOptions { MaxDegreeOfParallelism = 3, CancellationToken = ct },
+                async (entry, cancellation) =>
             {
-                await retryPool.WaitAsync(ct).ConfigureAwait(false);
                 try
                 {
-                    if (await RetryAsync(entry).WaitAsync(ct).ConfigureAwait(false))
+                    if (await RetryAsync(entry).WaitAsync(cancellation).ConfigureAwait(false))
                         Interlocked.Increment(ref succeeded);
                 }
                 catch (Exception ex) when (ex is not OperationCanceledException)
                 {
-                    entry.LastReason = ShortExceptionTag(ex);
+                    FailedEntries.UpdateReason(entry, ShortExceptionTag(ex));
                 }
                 finally
                 {
-                    retryPool.Release();
                     int curDone = Interlocked.Increment(ref done);
                     onProgress?.Invoke(curDone, total, Volatile.Read(ref succeeded));
                 }
-            }).ToArray();
-
-            await Task.WhenAll(tasks).ConfigureAwait(false);
+            }).ConfigureAwait(false);
 
             int remaining = FailedEntries.Count;
             ModLog.Info($"[PosterFix] Manual retry finished: total={total}, succeeded={succeeded}, remaining={remaining}" +
@@ -278,6 +342,7 @@ public static class PosterWallPatches
         if (Verified.ContainsKey(path) && Inspect(path) == ImageState.Valid && !token.IsCancellationRequested)
         {
             Interlocked.Increment(ref _statCacheHits);
+            NotifyStatsChanged();
             return Task.FromResult<string?>(path);
         }
         var request = new FailedPosterEntry
@@ -304,8 +369,8 @@ public static class PosterWallPatches
             if (request.DirectoryToken != _directory.Token) return Task.FromResult(false);
             if (!Inflight.TryGetValue(path, out var state))
             {
-                if (retry && (!FailedEntries.TryGetValue(path, out var current) || current != request))
-                    return Task.FromResult(current == null);
+                // A stale retry snapshot can refer to an evicted or replaced entry.
+                if (retry && FailedEntries.Find(path) != request) return Task.FromResult(request.Recovered);
                 state = new InflightState();
                 Inflight.Add(path, state);
                 state.Completion = Task.Run(() => RunDownloadAsync(request, state, retry));
@@ -343,32 +408,33 @@ public static class PosterWallPatches
         {
             if (ct != _directory.Token) return false;
             Inflight.Remove(path);
-            FailedEntries.TryGetValue(path, out var previous);
             if (ok)
             {
-                if (FailedEntries.TryRemove(path, out var recovered))
+                if (FailedEntries.Recover(path) is { } recovered)
                 {
                     Interlocked.Increment(ref _statRetryRecovered);
                     state.OnSuccess.AddRange(recovered.SuccessCallbacks);
+                    recovered.SuccessCallbacks.Clear();
                 }
             }
             else
             {
                 Interlocked.Increment(ref _statFailed);
-                request.LastReason = reason;
+                FailedEntries.UpdateReason(request, reason);
+                var previous = FailedEntries.Find(path);
                 if (previous != null && previous != request)
                 {
                     request.SuccessCallbacks.AddRange(previous.SuccessCallbacks);
-                    request.AutoRetryPasses = previous.AutoRetryPasses;
+                    request.AutoRetryPasses = Volatile.Read(ref previous.AutoRetryPasses);
                 }
                 request.SuccessCallbacks.AddRange(state.OnSuccess);
                 if (request.SuccessCallbacks.Count > 32)
                     request.SuccessCallbacks.RemoveRange(0, request.SuccessCallbacks.Count - 32);
-                FailedEntries[path] = request;
+                FailedEntries.Remember(request, Inflight.ContainsKey);
             }
         }
 
-        if (!ok) ScheduleGentleAutoRetry();
+        if (!ok) ScheduleGentleAutoRetry(ct);
         if (ok)
         {
             foreach (var cb in state.OnSuccess)
@@ -383,68 +449,64 @@ public static class PosterWallPatches
         return ok;
     }
 
-    private static void ScheduleGentleAutoRetry()
+    private static void ScheduleGentleAutoRetry(CancellationToken directory)
     {
-        if (Interlocked.CompareExchange(ref _autoRetryScheduled, 1, 0) != 0) return;
-
-        _ = Task.Run(async () =>
+        lock (DownloadLock)
         {
-            try
+            if (directory != _directory.Token || _autoRetryDirectory == directory) return;
+            _autoRetryDirectory = directory;
+        }
+        _ = AutoRetryLoopAsync(directory);
+    }
+
+    private static async Task AutoRetryLoopAsync(CancellationToken directory)
+    {
+        static bool CanRetry(FailedPosterEntry e) => Volatile.Read(ref e.AutoRetryPasses) < 2;
+        try
+        {
+            await Task.Delay(TimeSpan.FromSeconds(10), directory).ConfigureAwait(false);
+            while (!directory.IsCancellationRequested)
             {
-                await Task.Delay(TimeSpan.FromSeconds(10)).ConfigureAwait(false);
-
-                var pending = FailedEntries.Values.Where(e => e.AutoRetryPasses < 2).ToList();
-                if (pending.Count == 0) return;
-
-                ModLog.Info($"[PosterFix] Auto-retrying {pending.Count} failed poster(s) in background...");
+                var pending = FailedEntries.Snapshot().Where(e => e.DirectoryToken == directory && CanRetry(e)).ToArray();
+                if (pending.Length == 0) return;
                 int recovered = 0;
-
-                using var gate = new SemaphoreSlim(2, 2);
-                var tasks = pending.Select(async entry =>
-                {
-                    entry.AutoRetryPasses++;
-                    await gate.WaitAsync().ConfigureAwait(false);
-                    try
+                await Parallel.ForEachAsync(pending, new ParallelOptions { MaxDegreeOfParallelism = 2, CancellationToken = directory },
+                    async (entry, _) =>
                     {
-                        if (await RetryAsync(entry).ConfigureAwait(false))
-                            Interlocked.Increment(ref recovered);
-                    }
-                    catch (Exception ex)
-                    {
-                        entry.LastReason = ShortExceptionTag(ex);
-                    }
-                    finally
-                    {
-                        gate.Release();
-                    }
-                }).ToArray();
-
-                await Task.WhenAll(tasks).ConfigureAwait(false);
+                        Interlocked.Increment(ref entry.AutoRetryPasses);
+                        try
+                        {
+                            if (await RetryAsync(entry).ConfigureAwait(false)) Interlocked.Increment(ref recovered);
+                        }
+                        catch (Exception ex) when (ex is not OperationCanceledException)
+                        {
+                            FailedEntries.UpdateReason(entry, ShortExceptionTag(ex));
+                        }
+                    }).ConfigureAwait(false);
                 if (recovered > 0)
-                {
-                    ModLog.Info($"[PosterFix] Background auto-retry recovered {recovered}/{pending.Count} poster(s), remaining failed={FailedEntries.Count}");
-                }
+                    ModLog.Info($"[PosterFix] Background auto-retry recovered {recovered}/{pending.Length} poster(s)");
                 NotifyStatsChanged();
+                if (!FailedEntries.Snapshot().Any(CanRetry)) return;
+                await Task.Delay(TimeSpan.FromSeconds(30), directory).ConfigureAwait(false);
             }
-            catch (Exception ex)
+        }
+        catch (OperationCanceledException) when (directory.IsCancellationRequested) { }
+        catch (Exception ex) { ModLog.Warn($"[PosterFix] Auto-retry error: {ex.GetType().Name}"); }
+        finally
+        {
+            // A failure may arrive between the last snapshot and releasing ownership.
+            // Never reset the loop for a newer directory.
+            bool restart = false;
+            lock (DownloadLock)
             {
-                ModLog.Warn($"[PosterFix] Auto-retry error: {ex.Message}");
-            }
-            finally
-            {
-                Interlocked.Exchange(ref _autoRetryScheduled, 0);
-                // If some entries still have pass 1 remaining, schedule one more gentle pass
-                if (FailedEntries.Values.Any(e => e.AutoRetryPasses < 2))
+                if (_autoRetryDirectory == directory)
                 {
-                    _ = Task.Run(async () =>
-                    {
-                        await Task.Delay(TimeSpan.FromSeconds(20)).ConfigureAwait(false);
-                        if (FailedEntries.Values.Any(e => e.AutoRetryPasses < 2))
-                            ScheduleGentleAutoRetry();
-                    });
+                    _autoRetryDirectory = null;
+                    restart = FailedEntries.Snapshot().Any(CanRetry);
                 }
             }
-        });
+            if (restart) ScheduleGentleAutoRetry(directory);
+        }
     }
 
     private static async Task<(bool Ok, string Reason)> DownloadAndStoreAsync(
@@ -815,9 +877,40 @@ public static class PosterWallPatches
         return ex.GetType().Name;
     }
 
+    // Use a fixed window, not a trailing debounce: continuous scrolling must
+    // still report progress. Re-open before invoking callbacks so a last change
+    // during publication always schedules another flush.
+    internal sealed class StatsBatch(Func<Task> delay, Action publish)
+    {
+        private int _scheduled;
+
+        internal void Signal()
+        {
+            if (Interlocked.Exchange(ref _scheduled, 1) == 0) _ = FlushAsync();
+        }
+
+        private async Task FlushAsync()
+        {
+            await delay().ConfigureAwait(false);
+            Interlocked.Exchange(ref _scheduled, 0);
+            publish();
+        }
+    }
+
+    private static readonly StatsBatch Notifications = new(() => Task.Delay(200), PublishStats);
+
     private static void NotifyStatsChanged()
     {
-        try { StatsChanged?.Invoke(); } catch { }
+        if (StatsChanged != null) Notifications.Signal();
+    }
+
+    private static void PublishStats()
+    {
+        if (StatsChanged is not { } handlers) return;
+        // Prime the cached summary before the settings and banner dispatch to UI.
+        _ = FailedEntries.Breakdown();
+        foreach (Action handler in handlers.GetInvocationList())
+            try { handler(); } catch { }
     }
 
     private static string ComputeCachePath(string url, ImageCacheService.ImageCacheType cacheType)

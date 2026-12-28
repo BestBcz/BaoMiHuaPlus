@@ -4,6 +4,23 @@ namespace BaoMiHuaPlus.Services;
 
 internal static class PosterFacts
 {
+    private static readonly string[] SizeUnits = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
+
+    internal readonly record struct RenderKey(uint Width, uint Height, ulong Bytes, uint Duration,
+        uint Watched, bool Single, bool Quality, bool Progress, bool Details);
+
+    // The host mutates the same file object as playback advances. Snapshot only
+    // values used by visible fields, including whether the host owns the hint.
+    internal static RenderKey Key(MediaFile? file, PosterWallSettings settings, bool single, bool tipAvailable)
+    {
+        bool details = settings.ShowFileInfo && tipAvailable;
+        bool progress = single && settings.ShowProgress;
+        bool pixels = details || settings.ShowQuality;
+        return new(pixels ? file?.resolution_width ?? 0 : 0, pixels ? file?.resolution_height ?? 0 : 0,
+            details ? file?.size ?? 0 : 0, details || progress ? file?.display_total_duration ?? 0 : 0,
+            progress ? file?.watched_duration ?? 0 : 0, single, settings.ShowQuality, progress, details);
+    }
+
     // Cropped UHD cinema frames can have fewer than 2160 lines.
     // Never infer HDR, codec or dynamic range from a filename or poster.
     internal static string Quality(MediaFile? file)
@@ -43,11 +60,10 @@ internal static class PosterFacts
         if (dimensions.Length > 0) parts.Add(dimensions);
         if (file.size > 0)
         {
-            string[] units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB", "EiB"];
             double size = file.size;
             int index = 0;
-            while (size >= 1024 && index < units.Length - 1) { size /= 1024; index++; }
-            parts.Add(FormattableString.Invariant($"{size:0.##} {units[index]}"));
+            while (size >= 1024 && index < SizeUnits.Length - 1) { size /= 1024; index++; }
+            parts.Add(FormattableString.Invariant($"{size:0.##} {SizeUnits[index]}"));
         }
         uint seconds = file.display_total_duration;
         if (seconds > 0) parts.Add($"{seconds / 3600:D2}:{seconds / 60 % 60:D2}:{seconds % 60:D2}");

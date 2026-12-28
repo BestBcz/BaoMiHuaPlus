@@ -22,7 +22,9 @@ internal sealed class LibraryDialog
     private readonly StackPanel _rows = new() { Spacing = 6 };
     private readonly ScrollViewer _scroll;
     private readonly Dictionary<string, (string Folder, string Tags)> _drafts = new();
-    private LibraryEntry[] _all = [], _filtered = [];
+    private readonly DispatcherTimer _searchDelay = new() { Interval = TimeSpan.FromMilliseconds(160) };
+    private LibraryEntry[] _entries = [];
+    private LibraryCatalog.Row[] _all = [], _filtered = [];
     private LibraryEntry? _selected;
     private CancellationTokenSource? _scanning;
     private bool _changing, _closed;
@@ -70,7 +72,13 @@ internal sealed class LibraryDialog
         _dialog = new ContentDialog { Title = "媒体库", Content = body, CloseButtonText = "关闭", XamlRoot = root };
         Resize(root);
         _dialog.Resources["ContentDialogMaxWidth"] = 720.0;
-        _dialog.Closed += (_, _) => { _closed = true; _scanning?.Cancel(); };
+        _dialog.Closed += (_, _) =>
+        {
+            _closed = true;
+            _searchDelay.Stop();
+            _searchDelay.Tick -= SearchReady;
+            _scanning?.Cancel();
+        };
         Add(Row(_search, _scan));
         foreach (string label in new[] { "全部作品", "电影", "剧集", "本地收藏", "多版本", "疑似重复", "缺集线索", "资料不全" })
             _filter.Items.Add(label);
@@ -96,9 +104,27 @@ internal sealed class LibraryDialog
         Add(Row(_count, pager));
         _previous.Click += (_, _) => { _page--; Render(); };
         _next.Click += (_, _) => { _page++; Render(); };
-        _search.TextChanged += (_, _) => Filter();
+        _searchDelay.Tick += SearchReady;
+        _search.TextChanged += (_, _) =>
+        {
+            if (_closed) return;
+            _searchDelay.Stop();
+            if (_search.Text.Length == 0) Filter();
+            else _searchDelay.Start();
+        };
         _scan.Click += async (_, _) => await ScanAsync();
-        Reload();
+        _previous.IsEnabled = _next.IsEnabled = _scan.IsEnabled = false;
+        _count.Text = "正在读取本地索引…";
+        _dialog.Opened += async (_, _) =>
+        {
+            try { await ReloadAsync(); }
+            catch (Exception ex)
+            {
+                if (!_closed) _count.Text = "读取索引失败，可尝试扫描更新。";
+                ModLog.Warn($"Library load interrupted ({ex.GetType().Name})");
+            }
+            finally { if (!_closed) _scan.IsEnabled = true; }
+        };
     }
 
     private void Resize(XamlRoot root)
@@ -125,17 +151,24 @@ internal sealed class LibraryDialog
         return row;
     }
 
-    private void Reload()
+    private void SearchReady(object? sender, object args) => Filter();
+
+    private async Task ReloadAsync()
     {
-        _all = ActorIndexService.LibrarySnapshot().OrderBy(item => item.Label, StringComparer.CurrentCultureIgnoreCase)
-            .ThenByDescending(item => item.Year).ToArray();
+        // The scan button stays disabled until the first read completes. Further
+        // reloads are serialized by ScanAsync, including after cancellation.
+        var entries = await Task.Run(() => ActorIndexService.LibrarySnapshot()
+            .OrderBy(item => item.Label, StringComparer.CurrentCultureIgnoreCase)
+            .ThenByDescending(item => item.Year).ToArray());
+        if (_closed) return;
+        _entries = entries;
         RefreshFavorites();
     }
 
     private void RefreshFavorites()
     {
-        _changing = true;
-        var favorites = _all.Select(item => _config.Favorite(item.Key)).OfType<LibraryFavorite>().ToArray();
+        _all = LibraryCatalog.Rows(_entries, _config.FavoriteSnapshot());
+        var favorites = _all.Select(row => row.Favorite).OfType<LibraryFavorite>().ToArray();
         static void Populate(ComboBox box, string title, IEnumerable<string> values)
         {
             var selected = box.SelectedIndex > 0 ? box.SelectedItem as string : null;
@@ -149,22 +182,26 @@ internal sealed class LibraryDialog
             }
             box.SelectedIndex = index;
         }
-        Populate(_folder, "全部分类", favorites.Select(f => f.Folder));
-        Populate(_tag, "全部标签", favorites.SelectMany(f => f.Tags));
-        _changing = false;
-        Filter(reset: false);
+        _changing = true;
+        try
+        {
+            Populate(_folder, "全部分类", favorites.Select(f => f.Folder));
+            Populate(_tag, "全部标签", favorites.SelectMany(f => f.Tags));
+        }
+        finally { _changing = false; }
+        Filter(reset: _searchDelay.IsEnabled);
     }
 
     private void Filter(bool reset = true)
     {
         if (_changing || _closed) return;
+        _searchDelay.Stop();
         if (reset) _page = 0;
         var query = _search.Text.Trim();
         var kind = (LibraryFilter)_filter.SelectedIndex;
         var folder = _folder.SelectedIndex > 0 ? _folder.SelectedItem as string : null;
         var tag = _tag.SelectedIndex > 0 ? _tag.SelectedItem as string : null;
-        _filtered = _all.Where(item => LibraryCatalog.Matches(item, _config.Favorite(item.Key),
-            kind, query, folder, tag)).ToArray();
+        _filtered = LibraryCatalog.Filter(_all, kind, query, folder, tag);
         Render(keepOffset: !reset);
     }
 
@@ -180,9 +217,8 @@ internal sealed class LibraryDialog
         if (_filtered.Length == 0)
             _rows.Children.Add(Note(_all.Length == 0 ? "还没有本地索引。浏览作品详情，或点「扫描更新」从客户端读取媒体库。" :
                 "没有符合条件的记录。可更改筛选条件或扫描更新。"));
-        foreach (var item in _filtered.Skip(_page * PageSize).Take(PageSize))
+        foreach (var (item, favorite) in _filtered.Skip(_page * PageSize).Take(PageSize))
         {
-            var favorite = _config.Favorite(item.Key);
             var text = new StackPanel { Spacing = 3 };
             text.Children.Add(new TextBlock
             {
@@ -266,7 +302,7 @@ internal sealed class LibraryDialog
             {
                 if (!_closed) _status.Text = message;
             }), cts.Token, refreshLibrary: true);
-            if (!_closed) Reload();
+            if (!_closed) await ReloadAsync();
         }
         catch (Exception ex)
         {

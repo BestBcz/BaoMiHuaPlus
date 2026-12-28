@@ -321,7 +321,7 @@ public static class ActorFilmographyPatches
             indexBar.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             indexBar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-            var (idxTotal, idxWithCrew) = ActorIndexService.GetIndexStats();
+            var (idxTotal, idxWithCrew) = await Task.Run(ActorIndexService.GetIndexStats);
             var indexStatusText = new TextBlock
             {
                 Text = $"本地演员索引：已收录 {idxWithCrew} / {idxTotal} 部影片的演职员信息",

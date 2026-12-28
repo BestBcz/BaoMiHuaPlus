@@ -24,6 +24,24 @@ internal sealed record LibraryEntry(int Type, string Id, string Title, string Ye
 
 internal static class LibraryCatalog
 {
+    // Only pair entries when the index or favorites change. Searching never
+    // locks the configuration or formats a new key for each item.
+    internal readonly record struct Row(LibraryEntry Item, LibraryFavorite? Favorite);
+
+    internal static Row[] Rows(LibraryEntry[] items, IReadOnlyDictionary<string, LibraryFavorite> favorites)
+    {
+        var rows = new Row[items.Length];
+        for (int i = 0; i < items.Length; i++)
+            rows[i] = new(items[i], favorites.Count == 0 ? null : favorites.GetValueOrDefault(items[i].Key));
+        return rows;
+    }
+
+    internal static Row[] Filter(Row[] rows, LibraryFilter filter, string query,
+        string? folder = null, string? tag = null) =>
+        filter == LibraryFilter.All && query.Length == 0 && folder == null && tag == null
+            ? rows
+            : Array.FindAll(rows, row => Matches(row.Item, row.Favorite, filter, query, folder, tag));
+
     internal static bool ValidKey(string key) => key is { Length: >= 3 and <= 21 } &&
         key[0] is '2' or '3' && key[1] == ':' && key[2] != '0' &&
         long.TryParse(key.AsSpan(2), NumberStyles.None, CultureInfo.InvariantCulture, out var id) && id > 0;
@@ -45,28 +63,30 @@ internal static class LibraryCatalog
             _ => true
         };
         if (!include) return false;
-        bool Has(string? value) => value?.Contains(search, StringComparison.OrdinalIgnoreCase) == true;
-        return search.Length == 0 || Has(item.Title) || Has(item.Year) || Has(item.Id) ||
-            Has(favorite?.Folder) || favorite?.Tags.Any(Has) == true;
+        if (search.Length == 0 || item.Title?.Contains(search, StringComparison.OrdinalIgnoreCase) == true ||
+            item.Year?.Contains(search, StringComparison.OrdinalIgnoreCase) == true ||
+            item.Id.Contains(search, StringComparison.OrdinalIgnoreCase)) return true;
+        if (favorite == null) return false;
+        if (favorite.Folder.Contains(search, StringComparison.OrdinalIgnoreCase)) return true;
+        foreach (string value in favorite.Tags)
+            if (value.Contains(search, StringComparison.OrdinalIgnoreCase)) return true;
+        return false;
     }
 
-    private static bool Loaded(Series.Seasons season)
+    private static bool Loaded(Series.Seasons season) =>
+        season.versions is { Count: > 0 } && season.versions.All(LoadedVersion);
+
+    private static bool LoadedVersion(Series.Versions? version)
     {
-        if (season.versions is not { Count: > 0 }) return false;
-        foreach (var version in season.versions)
+        if (version?.episodes is not { Count: > 0 }) return false;
+        var found = new HashSet<int>();
+        foreach (var episode in version.episodes)
         {
-            if (version?.episodes is not { Count: > 0 }) return false;
-            var found = new HashSet<int>();
-            foreach (var episode in version.episodes)
-            {
-                if (episode is not { index: > 0, files: not null } || !episode.files.All(LibraryAnalysis.Identified))
-                    return false;
-                if (episode.files.Count > 0) found.Add(episode.index);
-            }
-            if (found.Count == 0 || (version.matched_episode_count != 0 && version.matched_episode_count != found.Count))
+            if (episode is not { index: > 0, files: not null } || !episode.files.All(LibraryAnalysis.Identified))
                 return false;
+            if (episode.files.Count > 0) found.Add(episode.index);
         }
-        return true;
+        return found.Count > 0 && (version.matched_episode_count == 0 || version.matched_episode_count == found.Count);
     }
 
     internal static int[] PendingSeasons(Series.Data data)
@@ -99,17 +119,32 @@ internal static class LibraryCatalog
                     partial = true;
                     continue;
                 }
-                // Keep versions already present. Cross-check all stated totals before
-                // inferring gaps, even when a lazy response omits the season total.
+                // A complete response supersedes older copies of the same version.
+                // Compare opaque IDs only within this season. Anonymous versions
+                // cannot establish that an old file is a separate copy.
                 var original = seasons.Where(s => s.index == index).ToArray();
                 var totals = original.Concat(matches).SelectMany(s => new[] { s.season_episodes, s.total_episodes })
                     .Where(n => n > 0).Distinct().ToArray();
-                if (totals.Length > 1) partial = true;
-                var versions = original.Concat(matches).SelectMany(s => s.versions ?? [])
-                    .Where(v => v?.episodes is { Count: > 0 }).ToArray();
+                bool uncertain = totals.Length > 1;
+                var versions = matches.SelectMany(s => s.versions).ToList();
+                static bool HasId(string? id) => !string.IsNullOrWhiteSpace(id) && id != "0" && id == id.Trim();
+                var currentIds = versions.Select(v => v.id).Where(HasId).ToHashSet(StringComparer.Ordinal);
+                bool anonymous = versions.Any(v => !HasId(v.id));
+                foreach (var old in original.SelectMany(s => s.versions ?? []))
+                {
+                    if (old == null || currentIds.Contains(old.id)) continue;
+                    if (anonymous || !HasId(old.id))
+                    {
+                        uncertain = true;
+                        continue;
+                    }
+                    if (!LoadedVersion(old)) uncertain = true;
+                    versions.Add(old);
+                }
+                partial |= uncertain;
                 seasons.RemoveAll(s => s.index == index);
                 seasons.Add(new Series.Seasons { index = index, versions = versions,
-                    season_episodes = totals.Length == 1 ? totals[0] : 0 });
+                    season_episodes = !uncertain && totals.Length == 1 ? totals[0] : 0 });
             }
             catch (OperationCanceledException) when (cancellation.IsCancellationRequested) { throw; }
             catch (Exception) { partial = true; }

@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Reflection;
 using System.Runtime.CompilerServices;
 using System.Text.RegularExpressions;
@@ -40,7 +41,8 @@ public static class PlaybackCachePatches
         internal readonly PlaybackItem Item = item;
         internal readonly PlaybackMetrics Metrics = new(now, startAt);
         internal readonly BufferTimeline Timeline = new();
-        internal long NextStatsLog, NextPositionSample;
+        internal readonly BufferSampleGate Samples = new();
+        internal long NextStatsLog;
         internal readonly long LoadAt = now;
         internal string SeekKind = "unknown";
         internal long SeekHits;
@@ -287,12 +289,14 @@ public static class PlaybackCachePatches
             var s = owner.Active;
             if (s == null || player.CurPlaybackItem != s.Item) return;
             long now = Environment.TickCount64;
-            if (kind == "position" && player.PlaybackState == MediaPlaybackState.Playing
-                && now >= Interlocked.Read(ref s.NextPositionSample))
+            TimeSpan position = default;
+            bool playing = false;
+            if (kind == "position")
             {
-                Interlocked.Exchange(ref s.NextPositionSample, now + 500);
+                position = player.Position;
+                playing = player.PlaybackState == MediaPlaybackState.Playing;
                 // Continue recording when the control bar is hidden or its template has been unloaded.
-                RecordBuffer(s, player, player.Position.TotalSeconds, player.NaturalDuration.TotalSeconds, now, s.Dragging);
+                if (playing) RecordBuffer(s, player, position.TotalSeconds, now, s.Dragging);
             }
             lock (s)
             {
@@ -302,8 +306,8 @@ public static class PlaybackCachePatches
                 switch (kind)
                 {
                     case "position":
-                        m.Position(now, player.Position.TotalSeconds);
-                        if (player.PlaybackState == MediaPlaybackState.Playing) owner.LastGoodPosition = player.Position;
+                        m.Position(now, position.TotalSeconds);
+                        if (playing) owner.LastGoodPosition = position;
                         break;
                     case "error":
                         m.Fail(now);
@@ -546,45 +550,48 @@ public static class PlaybackCachePatches
         return false;
     }
 
-    private static void RecordBuffer(Session session, MediaPlayerKitPlayer player, double pos,
-        double duration, long now, bool dragging)
+    private static void RecordBuffer(Session session, MediaPlayerKitPlayer player, double? position,
+        long now, bool dragging)
     {
-        var sample = Sample(player);
-        if (!session.HasFreshSample(sample) || dragging) return;
-        long hits = player.KernelCacheHitCount;
-        lock (session)
+        bool enabled = ModConfig.Current.ShowBufferBarOnSeekBar;
+        if (!session.Samples.TryBegin(now, !position.HasValue, dragging, enabled,
+            now >= Interlocked.Read(ref session.NextStatsLog))) return;
+        try
         {
-            if (session.Closed) return;
-            if (ModConfig.Current.ShowBufferBarOnSeekBar)
-                session.Timeline.Sample(pos, sample.Ahead, duration, now, hits, dragging);
-            if (now >= session.NextStatsLog)
+            var sample = Sample(player);
+            if (!session.HasFreshSample(sample)) return;
+            long hits = player.KernelCacheHitCount;
+            double pos = position ?? (TryGetNativePlayerTime(player, out var clock) ? clock : player.Position.TotalSeconds);
+            double duration = enabled ? player.NaturalDuration.TotalSeconds : 0;
+            lock (session)
             {
-                bool starting = session.Metrics.StartupMs < 0;
-                session.NextStatsLog = now + (starting ? 5000 : 15000);
-                string ratio = sample.Need > 0 && sample.Down >= 0 ? $"{sample.Down / sample.Need:F2}" : "-";
-                ModLog.Info($"[Play {session.Id}] sinceLoadMs={now - session.LoadAt} starting={starting} aheadSec={sample.Ahead:F1} speedRatio={ratio} cacheEnabled={player.KernelCacheEnabled} hits={hits} segments={session.Timeline.Segments.Count}");
+                if (session.Closed) return;
+                if (enabled) session.Timeline.Sample(pos, sample.Ahead, duration, now, hits, session.Dragging);
+                if (now >= session.NextStatsLog)
+                {
+                    bool starting = session.Metrics.StartupMs < 0;
+                    session.NextStatsLog = now + (starting ? 5000 : 15000);
+                    string ratio = sample.Need > 0 && sample.Down >= 0 ? $"{sample.Down / sample.Need:F2}" : "-";
+                    ModLog.Info($"[Play {session.Id}] sinceLoadMs={now - session.LoadAt} starting={starting} aheadSec={sample.Ahead:F1} speedRatio={ratio} cacheEnabled={player.KernelCacheEnabled} hits={hits} segments={session.Timeline.Segments.Count}");
+                }
             }
         }
+        finally { session.Samples.End(now); }
     }
 
-    private static bool ReadTimeline(SeekBar bar, List<BufferSegment> ranges, out double duration)
+    private static bool ReadTimeline(SeekBar bar, BufferFrame frame)
     {
-        ranges.Clear();
-        duration = 0;
         if (bar.DataContext is not SeekBarViewModel vm ||
             F_SeekManager?.GetValue(vm) is not SeekBarMediaManager manager ||
             F_SeekPlayer?.GetValue(manager) is not MediaPlayerKitPlayer player ||
             State(player).Active is not { } session || player.CurPlaybackItem != session.Item) return false;
-        duration = player.NaturalDuration.TotalSeconds;
-        if (duration <= 0 || !double.IsFinite(duration)) return false;
-        var pos = TryGetNativePlayerTime(player, out var clock) ? clock : player.Position.TotalSeconds;
-        RecordBuffer(session, player, pos, duration, Environment.TickCount64, Input(manager).Dragging);
+        RecordBuffer(session, player, null, Environment.TickCount64, session.Dragging || Input(manager).Dragging);
         lock (session)
         {
             if (session.Closed || State(player).Active != session) return false;
-            ranges.AddRange(session.Timeline.Segments);
+            frame.Read(session.Timeline);
         }
-        return ranges.Count > 0;
+        return frame.Ranges.Count > 0;
     }
 
     internal static Canvas AddTimeline(Grid grid, FrameworkElement track)
@@ -606,18 +613,21 @@ public static class PlaybackCachePatches
         return overlay;
     }
 
-    internal static void DrawTimeline(Canvas overlay, FrameworkElement track, IReadOnlyList<BufferSegment> ranges,
-        double duration)
+    internal static void DrawTimeline(Canvas overlay, FrameworkElement track, BufferFrame frame)
     {
+        var ranges = frame.Ranges;
+        double duration = frame.Duration;
         double width = track.ActualWidth;
         if (width <= 1 || duration <= 0 || ranges.Count == 0)
         {
-            overlay.Visibility = Visibility.Collapsed;
+            frame.Invalidate();
+            if (overlay.Visibility != Visibility.Collapsed) overlay.Visibility = Visibility.Collapsed;
             return;
         }
         if (overlay.Visibility != Visibility.Visible) overlay.Visibility = Visibility.Visible;
         var origin = track.TransformToVisual(overlay).TransformPoint(new Windows.Foundation.Point(0, 0));
         double top = track is Slider ? -3 : origin.Y - 1;
+        if (!frame.NeedsDraw(width, origin.X, top)) return;
         int count = 0;
         foreach (var range in ranges)
         {
@@ -646,15 +656,29 @@ public static class PlaybackCachePatches
     {
         Canvas? overlay = null;
         FrameworkElement? track = null;
+        PlayerControls? controls = null;
+        PlayerPageViewModel? model = null;
         Microsoft.UI.Dispatching.DispatcherQueueTimer? timer = null;
-        var ranges = new List<BufferSegment>();
+        var frame = new BufferFrame();
+        void Hide()
+        {
+            frame.Invalidate();
+            if (overlay?.Visibility == Visibility.Visible) overlay.Visibility = Visibility.Collapsed;
+        }
+
         void UpdateBar()
         {
             try
             {
-                if (!ModConfig.Current.ShowBufferBarOnSeekBar || !ReadTimeline(__instance, ranges, out var duration))
+                // The playback event keeps collecting coverage while controls are hidden.
+                // Avoid reading the seek manager, native clock and statistics on those ticks.
+                if (!ModConfig.Current.ShowBufferBarOnSeekBar || model?.ControlsPanelHidden == true ||
+                    !__instance.IsLoaded || __instance.Visibility != Visibility.Visible || __instance.Opacity <= 0 ||
+                    __instance.ActualWidth <= 1 || __instance.XamlRoot?.IsHostVisible != true ||
+                    controls is { Visibility: Visibility.Collapsed } or { Opacity: <= 0 } ||
+                    !ReadTimeline(__instance, frame))
                 {
-                    if (overlay != null) overlay.Visibility = Visibility.Collapsed;
+                    Hide();
                     return;
                 }
                 if (overlay == null || track?.IsLoaded != true)
@@ -664,19 +688,47 @@ public static class PlaybackCachePatches
                     if (VisualTreeHelper.GetParent(track) is not Grid grid) return;
                     if (overlay != null && VisualTreeHelper.GetParent(overlay) is Grid old) old.Children.Remove(overlay);
                     overlay = AddTimeline(grid, track);
+                    frame.Invalidate();
                 }
-                DrawTimeline(overlay, track, ranges, duration);
+                DrawTimeline(overlay, track, frame);
             }
             catch (Exception ex)
             {
                 timer?.Stop();
-                if (overlay != null) overlay.Visibility = Visibility.Collapsed;
+                Hide();
                 ModLog.Warn($"Buffer timeline disabled for this seek bar: {ex.Message}");
             }
         }
 
+        void PanelChanged(object? sender, PropertyChangedEventArgs args)
+        {
+            if (args.PropertyName != nameof(PlayerPageViewModel.ControlsPanelHidden)) return;
+            __instance.DispatcherQueue.TryEnqueue(() =>
+            {
+                if (timer?.IsRunning == true && ReferenceEquals(sender, model)) UpdateBar();
+            });
+        }
+
         __instance.Loaded += (_, _) =>
         {
+            if (model != null) model.PropertyChanged -= PanelChanged;
+            model = null;
+            controls = null;
+            try
+            {
+                for (var node = VisualTreeHelper.GetParent(__instance); node != null; node = VisualTreeHelper.GetParent(node))
+                {
+                    if (node is PlayerControls panel) controls = panel;
+                    if (node is not Filmly.Views.PlayerPage page) continue;
+                    model = page.DataContext as PlayerPageViewModel ?? typeof(Filmly.Views.PlayerPage)
+                        .GetProperties(BindingFlags.Instance | BindingFlags.Public | BindingFlags.NonPublic)
+                        .FirstOrDefault(p => p.PropertyType == typeof(PlayerPageViewModel) && p.CanRead)
+                        ?.GetValue(page) as PlayerPageViewModel;
+                    break;
+                }
+            }
+            catch { /* A different host template can still use the bar's own visibility. */ }
+            if (model != null) model.PropertyChanged += PanelChanged;
             if (timer == null)
             {
                 timer = __instance.DispatcherQueue.CreateTimer();
@@ -689,7 +741,10 @@ public static class PlaybackCachePatches
         __instance.Unloaded += (_, _) =>
         {
             timer?.Stop();
-            if (overlay != null) overlay.Visibility = Visibility.Collapsed;
+            if (model != null) model.PropertyChanged -= PanelChanged;
+            model = null;
+            controls = null;
+            Hide();
         };
     }
 

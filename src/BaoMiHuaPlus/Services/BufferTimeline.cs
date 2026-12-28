@@ -9,6 +9,8 @@ internal sealed class BufferTimeline
     internal const int Limit = 64;
     private readonly List<BufferSegment> _segments = [];
     internal IReadOnlyList<BufferSegment> Segments => _segments;
+    internal long Revision { get; private set; }
+    internal double Duration => _duration;
     private double _duration, _target = -1, _priorAhead = -1;
     private long _seekAt, _hits;
 
@@ -27,7 +29,9 @@ internal sealed class BufferTimeline
         if (_duration > 0 && Math.Abs(duration - _duration) > 2)
         {
             _segments.Clear();
+            Revision++;
             _target = -1;
+            _priorAhead = -1;
         }
         _duration = duration;
 
@@ -52,6 +56,12 @@ internal sealed class BufferTimeline
 
         int index = 0;
         while (index < _segments.Count && _segments[index].End < start - 0.1) index++;
+        if (index < _segments.Count && _segments[index].Start <= start && _segments[index].End >= end)
+        {
+            // Refresh eviction age without invalidating identical geometry.
+            _segments[index] = _segments[index] with { Updated = now };
+            return;
+        }
         while (index < _segments.Count && _segments[index].Start <= end + 0.1)
         {
             var existing = _segments[index];
@@ -60,6 +70,7 @@ internal sealed class BufferTimeline
             _segments.RemoveAt(index);
         }
         _segments.Insert(index, new(start, end, now));
+        Revision++;
         if (_segments.Count > Limit)
         {
             int oldest = 0;
@@ -75,5 +86,65 @@ internal sealed class BufferTimeline
         if (i < 0) return;
         if (pos <= _segments[i].Start + 0.1) _segments.RemoveAt(i);
         else _segments[i] = _segments[i] with { End = pos };
+        Revision++;
+    }
+}
+
+// Both position events and the seek bar share this gate for one playback session.
+// Prefer the playback event, but let a visible bar poll while playback is paused.
+internal sealed class BufferSampleGate
+{
+    private long _next;
+
+    internal bool TryBegin(long now, bool fallback, bool dragging, bool enabled, bool statsDue)
+    {
+        if (dragging || (!enabled && (fallback || !statsDue))) return false;
+        long next = Interlocked.Read(ref _next);
+        if (now < next || (fallback && next != 0 && now - next < 250)) return false;
+        return Interlocked.CompareExchange(ref _next, long.MaxValue, next) == next;
+    }
+
+    internal void End(long now) => Interlocked.Exchange(ref _next, now + 500);
+}
+
+// The seek bar owns its copy. Timeline and revision are read together under the
+// playback lock, while layout, drawing and invalidation stay on the UI thread.
+internal sealed class BufferFrame
+{
+    private BufferTimeline? _source;
+    private long _revision;
+    private bool _dirty = true;
+    private double _width, _left, _top;
+    private readonly List<BufferSegment> _ranges = [];
+    internal IReadOnlyList<BufferSegment> Ranges => _ranges;
+    internal double Duration { get; private set; }
+
+    internal void Read(BufferTimeline source)
+    {
+        if (!ReferenceEquals(source, _source) || source.Revision != _revision)
+        {
+            _source = source;
+            _revision = source.Revision;
+            _ranges.Clear();
+            _ranges.AddRange(source.Segments);
+            _dirty = true;
+        }
+        if (Duration != source.Duration)
+        {
+            Duration = source.Duration;
+            _dirty = true;
+        }
+    }
+
+    internal void Invalidate() => _dirty = true;
+
+    internal bool NeedsDraw(double width, double left, double top)
+    {
+        if (!_dirty && _width == width && _left == left && _top == top) return false;
+        _dirty = false;
+        _width = width;
+        _left = left;
+        _top = top;
+        return true;
     }
 }

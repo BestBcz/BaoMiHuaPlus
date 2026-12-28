@@ -49,6 +49,21 @@ internal static partial class Program
         };
         Check(PosterFacts.Describe(file) == "3840×1600 · 1.5 GiB · 01:30:00 · 平均总码率约 2.39 Mbps",
             "file hints include dimensions, size, time and the computed all-stream average rate");
+        var settings = new PosterWallSettings();
+        var initial = PosterFacts.Key(file, settings, true, false);
+        file.size++;
+        Check(initial == PosterFacts.Key(file, settings, true, false) &&
+            initial != PosterFacts.Key(file, settings, true, true),
+            "native tooltip suppresses file-size invalidations until released");
+        file.watched_duration = 10;
+        Check(initial != PosterFacts.Key(file, settings, true, false),
+            "in-place playback updates invalidate poster progress");
+        var series = PosterFacts.Key(file, settings, false, true);
+        file.watched_duration++;
+        Check(series == PosterFacts.Key(file, settings, false, true) && !series.Progress,
+            "episode progress does not redraw the series card");
+        settings.ShowQuality = false;
+        Check(series != PosterFacts.Key(file, settings, false, true), "poster settings invalidate cached content");
         Check(PosterFacts.Describe(new MediaFile { size = 1 }) == "1 B" &&
             PosterFacts.Describe(new MediaFile { total_duration = 90001 }) == "25:00:01",
             "partial media metadata needs no placeholders and long durations do not wrap");

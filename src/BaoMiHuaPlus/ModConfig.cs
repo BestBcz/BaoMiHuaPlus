@@ -184,6 +184,11 @@ public sealed class ModConfig
         lock (_lock) return LibraryFavorites.GetValueOrDefault(key);
     }
 
+    internal Dictionary<string, LibraryFavorite> FavoriteSnapshot()
+    {
+        lock (_lock) return new(LibraryFavorites, StringComparer.Ordinal);
+    }
+
     internal bool TrySetFavorite(string key, LibraryFavorite? value)
     {
         if (!LibraryCatalog.ValidKey(key) || value is { IsValid: false }) return false;
