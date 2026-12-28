@@ -55,6 +55,7 @@ internal static partial class Program
         Console.WriteLine("Host " + host.GetName().Version);
         PlaybackCachePatches.Install(harmony, host);
         PreparationPatches.Install(harmony);
+        SmartSkipPatches.Install(harmony);
         CachePathPatches.Install(harmony);
         PosterWallPatches.Install(harmony);
         ActorFilmographyPatches.Install(harmony);
@@ -69,6 +70,9 @@ internal static partial class Program
     private static async Task RunTests()
     {
         TestConfigRecovery();
+        SmartSkipPolicyTests();
+        SmartSkipConfigTests();
+        SmartSkipResolverTests();
         TestPosterHandlers();
         await TestUpdateCheckRecovery();
         await TestUpdater();

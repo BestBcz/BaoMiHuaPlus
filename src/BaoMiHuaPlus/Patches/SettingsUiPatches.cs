@@ -943,6 +943,32 @@ public static class SettingsUiPatches
         // ============================================================
         // 5. Feature Toggles
         // ============================================================
+        var skipOptions = new StackPanel
+        {
+            Spacing = 8,
+            Margin = new Thickness(16, 0, 0, 0),
+            Visibility = cfg.SmartSkip.Enabled ? Visibility.Visible : Visibility.Collapsed
+        };
+        body.Children.Add(MakeToggleRow(
+            "智能跳过片头片尾",
+            "有时间标记时显示跳过按钮。可在播放页打开“片头片尾”编辑标记，规则保存在本机。",
+            cfg.SmartSkip.Enabled, v =>
+            {
+                cfg.SmartSkip.Enabled = v;
+                skipOptions.Visibility = v ? Visibility.Visible : Visibility.Collapsed;
+                SaveSettings();
+            }));
+        skipOptions.Children.Add(MakeToggleRow(
+            "剧集自动跳过",
+            "正常播放进入片头或片尾时，倒计时 3 秒后跳过。可以取消倒计时，也可以在跳过后撤销。",
+            cfg.SmartSkip.AutoSeries, v => { cfg.SmartSkip.AutoSeries = v; SaveSettings(); }));
+        skipOptions.Children.Add(MakeToggleRow(
+            "电影片头提示",
+            "默认只提示电影片尾。开启后也提示片头，电影始终由你决定是否跳过。",
+            cfg.SmartSkip.MovieIntro, v => { cfg.SmartSkip.MovieIntro = v; SaveSettings(); }));
+        body.Children.Add(skipOptions);
+        body.Children.Add(MakeDivider(dividerBrush));
+
         body.Children.Add(MakeToggleRow(
             "极速快进响应",
             "单次跳转跳过 60 毫秒防抖，连续操作仍合并处理。缓冲阈值由播放策略控制。",
