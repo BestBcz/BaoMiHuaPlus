@@ -52,9 +52,10 @@ internal static partial class Program
         var settings = PosterWallSettings.ForNewInstall();
         var initial = PosterFacts.Key(file, settings, true, false);
         file.size++;
-        Check(initial == PosterFacts.Key(file, settings, true, false) &&
-            initial != PosterFacts.Key(file, settings, true, true),
-            "native tooltip suppresses file-size invalidations until released");
+        Check(initial != PosterFacts.Key(file, settings, true, false) &&
+            !initial.Details && PosterFacts.Key(file, settings, true, true).Details,
+            "bitrate uses file size even when the native tooltip has priority");
+        initial = PosterFacts.Key(file, settings, true, false);
         file.watched_duration = 10;
         Check(initial != PosterFacts.Key(file, settings, true, false),
             "in-place playback updates invalidate poster progress");

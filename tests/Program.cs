@@ -79,6 +79,7 @@ internal static partial class Program
         SkipHistoryTests();
         ManualSeekCaptureTests();
         PosterBadgeTests();
+        PosterDataTests();
         PosterLayoutTests();
         LibraryAnalysisTests();
         await LibraryCatalogTests();

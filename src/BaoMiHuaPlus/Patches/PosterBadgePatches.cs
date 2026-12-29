@@ -48,6 +48,7 @@ internal static class PosterBadgePatches
 
     internal static void Install(Harmony harmony)
     {
+        PosterAlbumPatches.Install(harmony);
         foreach (var type in new[] { typeof(FilmGridViewItem), typeof(MediaGridViewItem) })
             PatchGroup.Install(harmony, typeof(PosterBadgePatches), "poster_badge_" + type.Name,
                 "海报角标 " + type.Name, group =>
@@ -86,6 +87,11 @@ internal static class PosterBadgePatches
             {
                 if (sender is UserControl view && Live.TryGetValue(view, out var card)) card.Schedule();
             };
+            __instance.EffectiveViewportChanged += static (sender, args) =>
+            {
+                if (sender is UserControl view && Live.TryGetValue(view, out var card))
+                    card.ViewportChanged(args.EffectiveViewport);
+            };
         }
         catch (Exception ex) { ModLog.Warn($"Poster badge unavailable ({ex.GetType().Name})"); }
     }
@@ -112,8 +118,13 @@ internal static class PosterBadgePatches
         private ImageFileInfo? _item;
         private Grid? _root;
         private Border? _badge;
+        private Border? _progress;
         private ToolTip? _tip;
         private PosterFacts.RenderKey? _last;
+        private CancellationTokenSource? _lookup;
+        private PosterData? _detail;
+        private long _retryAfter;
+        private bool? _visible;
         private int _queued;
 
         internal void Refresh()
@@ -142,12 +153,65 @@ internal static class PosterBadgePatches
 
         internal void Reset()
         {
+            _lookup?.Cancel();
+            _lookup?.Dispose();
+            _lookup = null;
+            _detail = null;
+            _retryAfter = 0;
             if (_item != null) _item.PropertyChanged -= OnChanged;
             _item = null;
             Clear();
         }
 
         private void OnChanged(object? sender, PropertyChangedEventArgs args) => Schedule();
+
+        internal void ViewportChanged(Windows.Foundation.Rect rect)
+        {
+            bool visible = rect.Right > 0 && rect.Bottom > 0 &&
+                rect.Left < view.ActualWidth && rect.Top < view.ActualHeight;
+            if (_visible == visible) return;
+            _visible = visible;
+            if (visible) Schedule();
+        }
+
+        private bool OnScreen()
+        {
+            if (_visible == false || !view.IsLoaded || view.Visibility != Visibility.Visible ||
+                view.ActualWidth <= 0 || view.ActualHeight <= 0 || view.XamlRoot?.Content is not FrameworkElement root)
+                return false;
+            var point = view.TransformToVisual(root).TransformPoint(default);
+            return point.X < root.ActualWidth && point.Y < root.ActualHeight &&
+                point.X + view.ActualWidth > 0 && point.Y + view.ActualHeight > 0;
+        }
+
+        private async Task LoadDetail(ImageFileInfo item, string? fileId, CancellationToken token)
+        {
+            try
+            {
+                bool Visible() => !token.IsCancellationRequested && OnScreen() && ReferenceEquals(item, CurrentItem(view));
+                var result = await PosterDetails.Find(item.ImageTmdbId, item is TVSeriesImageFileInfo, fileId, Visible, token);
+                if (token.IsCancellationRequested || !ReferenceEquals(_item, item)) return;
+                // A later hover or scroll can retry incomplete/failed responses.
+                // No timer or polling is needed while the wall is idle.
+                if (result != null || OnScreen())
+                    _retryAfter = Environment.TickCount64 + PosterDetails.CacheMilliseconds;
+                if (result != null)
+                {
+                    _detail = result;
+                    Schedule();
+                }
+            }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { }
+            catch (Exception ex) { ModLog.Warn($"Poster details unavailable ({ex.GetType().Name})"); }
+            finally
+            {
+                if (_lookup?.Token == token)
+                {
+                    _lookup.Dispose();
+                    _lookup = null;
+                }
+            }
+        }
 
         internal void Schedule()
         {
@@ -162,6 +226,7 @@ internal static class PosterBadgePatches
             try
             {
                 if (_root != null && _badge != null) _root.Children.Remove(_badge);
+                if (_root != null && _progress != null) _root.Children.Remove(_progress);
                 if (_tip != null && ReferenceEquals(view.ReadLocalValue(ToolTipService.ToolTipProperty), _tip))
                     view.ClearValue(ToolTipService.ToolTipProperty);
             }
@@ -169,6 +234,43 @@ internal static class PosterBadgePatches
             _tip = null;
             _root = null;
             _badge = null;
+            _progress = null;
+        }
+
+        // In both 1.2.6 templates row 0 holds the poster, followed by the title.
+        // Leave the host's rating visible at bottom right.
+        private void UpdateBadge(ref Border? badge, Grid? root, string text, bool progress)
+        {
+            if (badge != null && (text.Length == 0 || !ReferenceEquals(root, _root) ||
+                !ReferenceEquals(badge.Parent, root)))
+            {
+                _root?.Children.Remove(badge);
+                badge = null;
+            }
+            if (root == null || text.Length == 0) return;
+            if (badge?.Child is TextBlock label)
+            {
+                if (label.Text != text) label.Text = text;
+                return;
+            }
+            badge = new Border
+            {
+                IsHitTestVisible = false,
+                HorizontalAlignment = progress ? HorizontalAlignment.Left : HorizontalAlignment.Right,
+                VerticalAlignment = progress ? VerticalAlignment.Bottom : VerticalAlignment.Top,
+                Margin = new Thickness(5), Padding = new Thickness(5, 2, 5, 2),
+                Background = new SolidColorBrush(Color.FromArgb(210, 16, 23, 32)),
+                CornerRadius = new CornerRadius(4),
+                Child = new TextBlock
+                {
+                    Text = text, FontSize = 11, FontWeight = FontWeights.SemiBold,
+                    TextAlignment = TextAlignment.Center,
+                    Foreground = new SolidColorBrush(Color.FromArgb(255, 247, 250, 255))
+                }
+            };
+            Grid.SetColumnSpan(badge, Math.Max(1, root.ColumnDefinitions.Count));
+            Canvas.SetZIndex(badge, progress ? 21 : 20);
+            root.Children.Add(badge);
         }
 
         private void Render()
@@ -180,7 +282,8 @@ internal static class PosterBadgePatches
                 // must not display the previous film's progress or tooltip.
                 if (_item == null || !view.IsLoaded || !ReferenceEquals(_item, CurrentItem(view))) return;
                 var settings = ModConfig.Current.PosterWall;
-                var file = _item.Base_File_Info;
+                var data = PosterData.Resolve(_item.Base_File_Info, PosterAlbumPatches.Get(_item), _detail);
+                var file = data.File;
                 bool single = SingleFile(_item);
                 var root = view.Content as Grid ?? (view.Content as Border)?.Child as Grid;
                 var local = view.ReadLocalValue(ToolTipService.ToolTipProperty);
@@ -191,15 +294,18 @@ internal static class PosterBadgePatches
                 }
                 bool available = _tip != null || (local == DependencyProperty.UnsetValue &&
                     ToolTipService.GetToolTip(view) == null);
-                var key = PosterFacts.Key(file, settings, single, available);
+                if (_lookup == null && Environment.TickCount64 >= _retryAfter && _item is FilmImageFileInfo &&
+                    data.NeedsDetail(!single, settings, available) && OnScreen())
+                {
+                    _lookup = new();
+                    _ = LoadDetail(_item, data.FileId, _lookup.Token);
+                }
+                var key = PosterFacts.Key(file, settings, single, available, data.LastEpisode, data.Tags);
                 if (key == _last && ReferenceEquals(root, _root) &&
-                    (_badge == null || ReferenceEquals(_badge.Parent, root))) return;
-                string quality = key.Quality ? PosterFacts.Quality(file) : "";
-                string progress = key.Progress ? PosterFacts.Progress(file) : "";
-                string details = key.Details ? PosterFacts.Describe(file) : "";
+                    (_badge == null || ReferenceEquals(_badge.Parent, root)) &&
+                    (_progress == null || ReferenceEquals(_progress.Parent, root))) return;
+                string details = key.Details ? PosterFacts.Describe(file, data.Tags) : "";
                 if (details.Length > 0 && !single) details = "关联文件 · " + details;
-                if (quality.Length > 0 && !single) quality = "文件 " + quality;
-                string text = quality.Length == 0 ? progress : progress.Length > 0 ? $"{quality}\n{progress}" : quality;
                 // A progress change should not tear down the existing controls.
                 // Never overwrite a tooltip or binding supplied by the host.
                 if (details.Length == 0 && _tip != null)
@@ -213,38 +319,10 @@ internal static class PosterBadgePatches
                     ToolTipService.SetToolTip(view, _tip);
                 }
                 else if (_tip != null && _tip.Content as string != details) _tip.Content = details;
-                _last = key;
-                if (_badge != null && (text.Length == 0 || !ReferenceEquals(root, _root) ||
-                    !ReferenceEquals(_badge.Parent, root)))
-                {
-                    _root?.Children.Remove(_badge);
-                    _badge = null;
-                }
+                UpdateBadge(ref _badge, root, PosterFacts.QualityBadge(file, key), progress: false);
+                UpdateBadge(ref _progress, root, key.Progress ? PosterFacts.Progress(file) : key.Episode ?? "", progress: true);
                 _root = root;
-                if (_root == null || text.Length == 0) return;
-                if (_badge?.Child is TextBlock label)
-                {
-                    if (label.Text != text) label.Text = text;
-                    return;
-                }
-                _badge = new Border
-                {
-                    IsHitTestVisible = false,
-                    HorizontalAlignment = HorizontalAlignment.Right, VerticalAlignment = VerticalAlignment.Top,
-                    Margin = new Thickness(6), Padding = new Thickness(6, 3, 6, 3),
-                    Background = new SolidColorBrush(Color.FromArgb(218, 16, 23, 32)),
-                    CornerRadius = new CornerRadius(5),
-                    Child = new TextBlock
-                    {
-                        Text = text, FontSize = 11, FontWeight = FontWeights.SemiBold,
-                        TextAlignment = TextAlignment.Center,
-                        Foreground = new SolidColorBrush(Color.FromArgb(255, 247, 250, 255))
-                    }
-                };
-                Grid.SetRowSpan(_badge, Math.Max(1, _root.RowDefinitions.Count));
-                Grid.SetColumnSpan(_badge, Math.Max(1, _root.ColumnDefinitions.Count));
-                Canvas.SetZIndex(_badge, 20);
-                _root.Children.Add(_badge);
+                _last = key;
             }
             catch (Exception ex)
             {
