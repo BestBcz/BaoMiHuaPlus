@@ -20,19 +20,31 @@ namespace BaoMiHuaPlus.Helpers;
 internal sealed class LibraryResults
 {
     private const int PageSize = 12;
+    // Both 1.2.8 navigation header templates start the title 38 DIPs into the page.
+    private const double Inset = 38;
     private readonly Page _page;
-    private readonly Grid _root = new() { Padding = new Thickness(20, 8, 20, 16), RowSpacing = 12 };
-    private readonly Grid _cards = new() { RowSpacing = 12, ColumnSpacing = 12, VerticalAlignment = VerticalAlignment.Top };
+    // Let the shell's backdrop continue below its header, including during theme changes.
+    private readonly Grid _root = new();
+    // Inset only the contents so the scrollbar stays at the window edge.
+    private readonly Grid _cards = new()
+    {
+        Margin = new Thickness(Inset, 4, Inset, 8), RowSpacing = 12, ColumnSpacing = 12,
+        VerticalAlignment = VerticalAlignment.Top
+    };
     private readonly ScrollViewer _scroll = new() { HorizontalScrollMode = ScrollMode.Disabled };
-    private readonly TextBlock _status = new() { FontSize = 13, Opacity = .78, TextWrapping = TextWrapping.Wrap };
+    private readonly TextBlock _status = new()
+    {
+        VerticalAlignment = VerticalAlignment.Center, FontSize = 13, Opacity = .72, TextWrapping = TextWrapping.Wrap
+    };
     private readonly ToggleButton _media = Tab("媒体库");
     private readonly ToggleButton _others = Tab("其他");
     private readonly Button _filters = new() { Content = "筛选", CornerRadius = new CornerRadius(7) };
-    private readonly ComboBox _sort = Picker("排序", "匹配度", "年份新到旧", "年份旧到新", "片名", "评分从高到低", "收藏优先");
+    private readonly ComboBox _sort = Picker("排序", "匹配度", "年份降序", "年份升序", "片名", "高分优先", "收藏优先");
     private readonly Button _more = new() { Content = "加载更多" };
     private readonly Button _prev = new() { Content = "上一页" };
     private readonly Button _next = new() { Content = "下一页" };
     private readonly TextBlock _number = new() { VerticalAlignment = VerticalAlignment.Center };
+    private readonly StackPanel _footer;
     private readonly List<Video> _videos = [];
     private readonly List<Button> _buttons = [];
     private SearchQuery _filter = new("");
@@ -49,36 +61,40 @@ internal sealed class LibraryResults
         _page = page;
         _root.Name = "BaoMiHuaPlusSearchResults";
         _media.IsChecked = true;
-        for (int i = 0; i < 4; i++)
-            _root.RowDefinitions.Add(new RowDefinition { Height = i == 2 ? new GridLength(1, GridUnitType.Star) : GridLength.Auto });
-        var top = new Grid { ColumnSpacing = 8, RowSpacing = 8 };
+        _root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        _root.RowDefinitions.Add(new RowDefinition());
+        _root.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        var top = new Grid { Margin = new Thickness(Inset, 16, Inset, 12), ColumnSpacing = 12 };
+        top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         top.ColumnDefinitions.Add(new ColumnDefinition());
         top.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         top.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         top.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         var tabs = Row(_media, _others);
         var controls = Row(_filters, _sort);
-        Grid.SetColumn(controls, 1);
+        Grid.SetColumn(_status, 1);
+        AutomationProperties.SetLiveSetting(_status, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
+        Grid.SetColumn(controls, 2);
         top.Children.Add(tabs);
+        top.Children.Add(_status);
         top.Children.Add(controls);
         top.SizeChanged += (_, e) =>
         {
-            bool narrow = e.NewSize.Width < 440;
+            bool narrow = e.NewSize.Width < 480;
+            controls.Margin = new Thickness(0, narrow ? 8 : 0, 0, 0);
             Grid.SetRow(controls, narrow ? 1 : 0);
-            Grid.SetColumn(controls, narrow ? 0 : 1);
-            Grid.SetColumnSpan(controls, narrow ? 2 : 1);
+            Grid.SetColumn(controls, narrow ? 0 : 2);
+            Grid.SetColumnSpan(controls, narrow ? 3 : 1);
         };
         _root.Children.Add(top);
-        Grid.SetRow(_status, 1);
-        AutomationProperties.SetLiveSetting(_status, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
-        _root.Children.Add(_status);
         _scroll.Content = _cards;
-        Grid.SetRow(_scroll, 2);
+        Grid.SetRow(_scroll, 1);
         _root.Children.Add(_scroll);
-        var footer = Row(_prev, _number, _next);
-        footer.HorizontalAlignment = HorizontalAlignment.Center;
-        Grid.SetRow(footer, 3);
-        _root.Children.Add(footer);
+        _footer = Row(_prev, _number, _next);
+        _footer.HorizontalAlignment = HorizontalAlignment.Center;
+        _footer.Margin = new Thickness(0, 8, 0, 12);
+        Grid.SetRow(_footer, 2);
+        _root.Children.Add(_footer);
         _media.Click += (_, _) => Switch(false);
         _others.Click += (_, _) => Switch(true);
         _prev.Click += (_, _) => Turn(-1);
@@ -91,10 +107,8 @@ internal sealed class LibraryResults
             int columns = Math.Clamp((int)((e.NewSize.Width + 12) / 368), 1, 4);
             if (_columns != columns) { _columns = columns; Arrange(); }
         };
-        _root.ActualThemeChanged += (_, _) => Theme();
         _root.Loaded += async (_, _) =>
         {
-            Theme();
             if (_resume) { _resume = false; await RefreshAsync(); }
         };
         _root.Unloaded += (_, _) =>
@@ -125,13 +139,6 @@ internal sealed class LibraryResults
         foreach (var value in values) picker.Items.Add(value);
         picker.SelectedIndex = 0;
         return picker;
-    }
-
-    private void Theme()
-    {
-        bool dark = _root.ActualTheme == ElementTheme.Dark;
-        _root.Background = new AccessibilitySettings().HighContrast ? null : new SolidColorBrush(dark
-            ? Color.FromArgb(255, 28, 31, 36) : Color.FromArgb(255, 248, 249, 251));
     }
 
     internal Task SearchAsync(string text)
@@ -226,6 +233,7 @@ internal sealed class LibraryResults
             _status.Text = "暂时无法更新搜索结果";
             _more.Content = "重试";
             _more.Visibility = Visibility.Visible;
+            Arrange();
         }
         finally { if (_current == pending) _current = null; }
     }
@@ -252,7 +260,7 @@ internal sealed class LibraryResults
     {
         int pages = (_items.Length + PageSize - 1) / PageSize;
         _index = Math.Clamp(_index, 0, Math.Max(0, pages - 1));
-        _prev.Visibility = _next.Visibility = _number.Visibility = pages > 1 ? Visibility.Visible : Visibility.Collapsed;
+        _footer.Visibility = pages > 1 ? Visibility.Visible : Visibility.Collapsed;
         _prev.IsEnabled = _index > 0;
         _next.IsEnabled = _index + 1 < pages;
         _number.Text = $"{_index + 1} / {pages}";
@@ -289,6 +297,7 @@ internal sealed class LibraryResults
             Grid.SetRow(_buttons[i], i / _columns);
             Grid.SetColumn(_buttons[i], i % _columns);
         }
+        if (_more.Visibility != Visibility.Visible) return;
         Grid.SetRow(_more, _cards.RowDefinitions.Count);
         Grid.SetColumnSpan(_more, _columns);
         _more.HorizontalAlignment = HorizontalAlignment.Center;
@@ -346,7 +355,7 @@ internal sealed class LibraryResults
         info.Children.Add(tags);
         Grid.SetColumn(info, 1);
         body.Children.Add(info);
-        var button = new Button { Content = body, Padding = new Thickness(12), CornerRadius = new CornerRadius(12),
+        var button = new Button { Content = body, Padding = new Thickness(12, 10, 12, 10), CornerRadius = new CornerRadius(12),
             HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Stretch };
         AutomationProperties.SetName(button, $"{hit.Title} {meta} {rating} {detail}");
         ToolTipService.SetToolTip(button, $"{hit.Title}  {meta}");
@@ -379,62 +388,101 @@ internal sealed class LibraryResults
     private void ShowFilters()
     {
         var flyout = new Flyout();
-        var panel = new StackPanel { Spacing = 9, Width = 244, RequestedTheme = _root.ActualTheme };
-        var fields = Picker("匹配字段", "全部字段", "片名", "导演", "演员");
-        var types = Picker("作品类型", "电影和剧集", "电影", "剧集");
-        var year = new TextBox { PlaceholderText = "年份", MaxLength = 4, Text = _filter.Year };
+        var panel = new StackPanel { Spacing = 12, Width = 252, RequestedTheme = _root.ActualTheme };
+        var types = Picker("作品类型", "不限", "电影", "剧集");
+        var year = new TextBox { PlaceholderText = "不限", MaxLength = 4, Text = _filter.Year };
         AutomationProperties.SetName(year, "年份");
-        var mark = Picker("本地收藏", "全部收藏状态", "已收藏", "未收藏");
-        var quality = Picker("画质", "全部画质", "8K", "4K", "1440p", "1080p", "720p");
+        var quality = Picker("画质", "不限", "8K", "4K", "1440p", "1080p", "720p");
+        var mark = Picker("本地收藏", "不限", "已收藏", "未收藏");
+        var fields = Picker("匹配字段", "全部字段", "片名", "导演", "演员");
         types.SelectedIndex = _filter.Type == 0 ? 0 : _filter.Type - 1;
         fields.SelectedIndex = (int)_filter.Field;
         mark.SelectedIndex = _filter.Favorite switch { true => 1, false => 2, _ => 0 };
         if (_filter.Quality.Length > 0) quality.SelectedItem = _filter.Quality;
-        var split = new Grid { ColumnSpacing = 8 };
-        split.ColumnDefinitions.Add(new ColumnDefinition());
-        split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(96) });
-        split.Children.Add(types);
-        Grid.SetColumn(year, 1);
-        split.Children.Add(year);
-        panel.Children.Add(fields);
-        panel.Children.Add(split);
-        panel.Children.Add(quality);
-        panel.Children.Add(mark);
+        var form = new Grid { ColumnSpacing = 16, RowSpacing = 8 };
+        form.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        form.ColumnDefinitions.Add(new ColumnDefinition());
+        void AddField(string name, Control input)
+        {
+            int row = form.RowDefinitions.Count;
+            form.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            var label = new TextBlock { Text = name, Opacity = .8, VerticalAlignment = VerticalAlignment.Center };
+            Grid.SetRow(label, row);
+            Grid.SetRow(input, row);
+            Grid.SetColumn(input, 1);
+            form.Children.Add(label);
+            form.Children.Add(input);
+        }
+        AddField("类型", types);
+        AddField("年份", year);
+        AddField("画质", quality);
+        AddField("收藏", mark);
+        AddField("匹配", fields);
+        panel.Children.Add(form);
+
+        var hint = new TextBlock { FontSize = 13, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
+        AutomationProperties.SetLiveSetting(hint, Microsoft.UI.Xaml.Automation.Peers.AutomationLiveSetting.Polite);
+        void Message(string text)
+        {
+            hint.Text = text;
+            hint.Visibility = text.Length == 0 ? Visibility.Collapsed : Visibility.Visible;
+        }
         var history = new CheckBox { Content = "记住最近 8 次搜索", IsChecked = ModConfig.Current.Search.Remember };
-        var clear = new Button { Content = "清空" };
-        var hint = new TextBlock { FontSize = 12, Opacity = .8, TextWrapping = TextWrapping.Wrap,
-            Text = "也可以输入「导演:诺兰 年份:2010」。关闭记录会清空历史。" };
+        var clear = new Button { Content = "清空", IsEnabled = ModConfig.Current.Search.Recent is { Length: > 0 } };
+        var historyRow = Row(history, clear);
+        historyRow.Visibility = Visibility.Collapsed;
+        history.Unchecked += (_, _) => Message(clear.IsEnabled ? "应用后将清空最近搜索。" : "");
+        history.Checked += (_, _) => Message("");
         clear.Click += (_, _) =>
         {
             var config = ModConfig.Current;
-            hint.Text = config.TrySaveSearch(config.Search with { Recent = [] }) ? "已清空最近搜索" : "清空失败";
+            bool saved = config.TrySaveSearch(config.Search with { Recent = [] });
+            clear.IsEnabled = !saved;
+            Message(saved ? "已清空最近搜索" : "清空失败");
         };
-        panel.Children.Add(Row(history, clear));
+        var arrow = new FontIcon { Glyph = "\uE70D", FontSize = 10 };
+        var recent = new Button { Content = Row(new TextBlock { Text = "最近搜索" }, arrow), Padding = new Thickness(6, 5, 6, 5) };
+        if (UpdateUiHelper.TryGetThemeStyle("SubtleButtonStyle") is { } subtle) recent.Style = subtle;
+        AutomationProperties.SetName(recent, "最近搜索");
+        recent.Click += (_, _) =>
+        {
+            bool expand = historyRow.Visibility == Visibility.Collapsed;
+            historyRow.Visibility = expand ? Visibility.Visible : Visibility.Collapsed;
+            arrow.Glyph = expand ? "\uE70E" : "\uE70D";
+        };
+        panel.Children.Add(historyRow);
         panel.Children.Add(hint);
-        var reset = new Button { Content = "重置筛选" };
+        var reset = new Button { Content = "重置" };
         reset.Click += (_, _) =>
         {
             year.Text = "";
             fields.SelectedIndex = types.SelectedIndex = quality.SelectedIndex = mark.SelectedIndex = 0;
+            Message("");
         };
         var apply = new Button { Content = "应用" };
+        if (UpdateUiHelper.TryGetThemeStyle("AccentButtonStyle") is { } accent) apply.Style = accent;
         apply.Click += async (_, _) =>
         {
             var next = new SearchQuery("", (SearchField)fields.SelectedIndex, types.SelectedIndex == 0 ? 0 : types.SelectedIndex + 1,
                 year.Text.Trim(), Favorite: mark.SelectedIndex == 0 ? null : mark.SelectedIndex == 1,
                 Quality: quality.SelectedIndex == 0 ? "" : (string)quality.SelectedItem);
             SearchSyntax.Parse(next with { Text = _text }, out var error);
-            if (error.Length > 0) { hint.Text = error; return; }
+            if (error.Length > 0) { Message(error); return; }
             var config = ModConfig.Current;
             bool remember = history.IsChecked == true;
             if (config.Search.Remember != remember && !config.TrySaveSearch(config.Search with { Remember = remember }))
-            { hint.Text = "搜索记录设置保存失败"; return; }
+            { Message("搜索记录设置保存失败"); return; }
             _filter = next;
             _filters.Content = next == new SearchQuery("") ? "筛选" : "已筛选";
             flyout.Hide();
             await RefreshAsync(reuse: true);
         };
-        panel.Children.Add(Row(apply, reset));
+        var actions = new Grid();
+        var buttons = Row(reset, apply);
+        buttons.HorizontalAlignment = HorizontalAlignment.Right;
+        actions.Children.Add(recent);
+        actions.Children.Add(buttons);
+        panel.Children.Add(actions);
         flyout.Content = new ScrollViewer { Content = panel, MaxHeight = Math.Max(160, _root.ActualHeight - 72),
             RequestedTheme = _root.ActualTheme };
         flyout.ShowAt(_filters);

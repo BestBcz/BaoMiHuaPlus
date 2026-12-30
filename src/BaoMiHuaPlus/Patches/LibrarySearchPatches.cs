@@ -32,6 +32,8 @@ internal static class LibrarySearchPatches
                 throw new MissingFieldException("1.2.8 search controls");
             var shell = typeof(ShellPage);
             group.Add(AccessTools.Constructor(shell, [typeof(ShellViewModel)]), postfix: nameof(Attach));
+            group.Add(AccessTools.DeclaredMethod(shell, nameof(ShellPage.NavViewSearchBoxKeyboardAcceleratorFocus_OnInvoked)),
+                nameof(FocusSearch));
             group.Add(AccessTools.DeclaredMethod(shell, "A", [typeof(AutoSuggestBox),
                 typeof(AutoSuggestBoxTextChangedEventArgs)]), nameof(TextChanged));
             group.Add(AccessTools.DeclaredMethod(shell, "A", [typeof(AutoSuggestBox),
@@ -49,12 +51,19 @@ internal static class LibrarySearchPatches
         try
         {
             if (SearchBox?.GetValue(__instance) is not AutoSuggestBox box) return;
-            var key = new KeyboardAccelerator { Key = VirtualKey.K, Modifiers = VirtualKeyModifiers.Control };
-            key.Invoked += __instance.NavViewSearchBoxKeyboardAcceleratorFocus_OnInvoked;
-            __instance.KeyboardAccelerators.Add(key);
             Shells.Add(__instance, new Suggestions(__instance, box));
+            TitleBarSearch.Attach(__instance, box);
         }
         catch (Exception ex) { Warn(ex); }
+    }
+
+    // Ctrl+F should not open the sidebar when the shared input is already in the title bar.
+    private static bool FocusSearch(ShellPage __instance, KeyboardAcceleratorInvokedEventArgs? __1)
+    {
+        if (SearchBox?.GetValue(__instance) is not AutoSuggestBox { Parent: Grid { Name: "TitleBarArea" } } box ||
+            !box.Focus(FocusState.Keyboard)) return true;
+        if (__1 != null) __1.Handled = true;
+        return false;
     }
 
     private static bool TextChanged(ShellPage __instance, AutoSuggestBoxTextChangedEventArgs __1)
@@ -121,7 +130,8 @@ internal static class LibrarySearchPatches
             _box = box;
             box.UpdateTextOnSelect = false;
             box.PlaceholderText = "搜片名、演员";
-            ToolTipService.SetToolTip(box, "搜索媒体库  ·  Ctrl+K / Ctrl+F");
+            ToolTipService.SetToolTip(box, "搜索媒体库  ·  Ctrl+F");
+            ToolTipService.SetPlacement(box, PlacementMode.Bottom);
             box.CornerRadius = new CornerRadius(8);
             box.GotFocus += (_, _) =>
             {
@@ -129,7 +139,8 @@ internal static class LibrarySearchPatches
                 if (string.IsNullOrWhiteSpace(box.Text)) Refresh();
             };
             box.Loaded += (_, _) => BindInput();
-            box.ActualThemeChanged += (_, _) => ApplyTheme();
+            // WinUI can stop delivering the field's own theme event after reparenting.
+            shell.ActualThemeChanged += (_, _) => box.DispatcherQueue.TryEnqueue(ApplyTheme);
             box.PreviewKeyDown += (_, e) =>
             {
                 if (e.Key == VirtualKey.Escape && !_composing) Stop();
@@ -152,7 +163,8 @@ internal static class LibrarySearchPatches
         private void BindInput()
         {
             var input = Find<TextBox>(_box);
-            if (input == null || input == _input) return;
+            if (input == null) return;
+            if (input == _input) { ApplyTheme(); return; }
             if (_input != null)
             {
                 _input.TextCompositionStarted -= Composing;
