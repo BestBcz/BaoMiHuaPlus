@@ -3,9 +3,13 @@ namespace BaoMiHuaPlus.Services;
 [Flags]
 internal enum SearchSource { Library = 1, Drive = 2, Online = 4, All = Library | Drive | Online }
 internal enum SearchField { All, Title, Director, Actor }
-internal enum SearchSort { Default, Newest, Oldest, Title }
+internal enum SearchSort { Default, Newest, Oldest, Title, Rating, FavoriteFirst }
 
-internal sealed record SearchQuery(string Text, SearchField Field = SearchField.All, int Type = 0, string Year = "");
+internal sealed record SearchQuery(string Text, SearchField Field = SearchField.All, int Type = 0, string Year = "",
+    string Director = "", string Actor = "", bool? Favorite = null, string Quality = "")
+{
+    internal bool LocalOnly => Director.Length > 0 || Actor.Length > 0 || Favorite.HasValue || Quality.Length > 0;
+}
 // Type 0 = unrestricted query, 1 = file, 2 = movie, 3 = series.
 // Only Library records may be used to navigate to an indexed item.
 // Online-only results always open a metadata view. File paths stay in memory.

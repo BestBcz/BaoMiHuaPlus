@@ -10,7 +10,7 @@ namespace BaoMiHuaPlus.Helpers;
 
 internal sealed partial class GlobalSearchDialog
 {
-    private const int PageSize = 4;
+    private const int PageSize = 12;
     private static int _open;
     private static readonly (SearchSource Source, string Name)[] Tabs =
     [
@@ -35,12 +35,17 @@ internal sealed partial class GlobalSearchDialog
     private readonly Button[] _tabs = Tabs.Select(t => ActionButton(t.Name)).ToArray();
     private readonly ComboBox _field = Pick("匹配字段", "全部字段", "片名 / 文件名", "导演", "演员");
     private readonly ComboBox _type = Pick("结果类型", "所有类型", "文件", "电影", "剧集");
-    private readonly ComboBox _sort = Pick("结果排序", "默认排序", "较新优先", "较早优先", "名称排序");
+    private readonly ComboBox _sort = Pick("结果排序", "默认排序", "较新优先", "较早优先", "名称排序", "评分从高到低", "收藏优先");
+    private readonly ComboBox _favorite = Pick("本地收藏", "不限收藏", "已收藏", "未收藏");
+    private readonly ComboBox _quality = Pick("已核实画质", "所有画质", "8K", "4K", "1440p", "1080p", "720p");
     private readonly TextBox _year = new() { PlaceholderText = "年份", MaxLength = 4, MinWidth = 0 };
     private readonly Grid _filters = new() { ColumnSpacing = 6, RowSpacing = 6, Visibility = Visibility.Collapsed };
     private readonly TextBlock _status = Text("", 12, true), _note = Text("", 12, true);
     private readonly TextBlock _page = Text("", 12, true);
     private readonly ScrollViewer _scroller = new() { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+    private readonly ScrollViewer _preview = new() { VerticalScrollBarVisibility = ScrollBarVisibility.Auto };
+    private readonly Grid _results = new();
+    private readonly Grid _toolbar = new() { ColumnSpacing = 6, RowSpacing = 4 };
     private readonly DispatcherTimer _delay = new() { Interval = TimeSpan.FromMilliseconds(180) };
     private SearchSource _scope = SearchSource.All;
     private SearchHit[] _items = [];
@@ -49,6 +54,8 @@ internal sealed partial class GlobalSearchDialog
     private int _current;
     private bool _posters, _disposed, _ready, _compact, _editingFilters, _composing;
     private string _warning = "";
+    private bool _anchored;
+    private SearchSource PendingRemote => _session.Pending & _scope & (SearchSource.Drive | SearchSource.Online);
 
     internal static async Task ShowAsync(Page page)
     {
@@ -114,13 +121,16 @@ internal sealed partial class GlobalSearchDialog
         _year.TextChanged += (_, _) => QueueLocal();
         _field.SelectionChanged += (_, _) => QueueLocal();
         _type.SelectionChanged += (_, _) => QueueLocal();
-        _sort.SelectionChanged += (_, _) => { _current = 0; _items = []; _details = null; Refresh(); };
+        _favorite.SelectionChanged += (_, _) => QueueLocal();
+        _quality.SelectionChanged += (_, _) => QueueLocal();
+        _sort.SelectionChanged += (_, _) => { ResetSelection(); Refresh(); };
         _delay.Tick += Debounced;
         _search.Click += async (_, _) =>
         {
-            if ((_session.Pending & (SearchSource.Drive | SearchSource.Online)) != 0)
+            _text.Focus(FocusState.Programmatic);
+            if (PendingRemote != 0)
             {
-                _session.Cancel();
+                _session.Cancel(PendingRemote);
                 _warning = "已取消。已返回的结果仍可查看。";
                 Refresh();
             }
@@ -132,11 +142,19 @@ internal sealed partial class GlobalSearchDialog
         {
             _posters = !_posters;
             _details = null;
+            _shownPage = -1;
+            _revealSelection = _anchored;
             Save(_config.Search with { Posters = _posters });
             Refresh();
+            _text.Focus(FocusState.Programmatic);
         };
-        _prev.Click += (_, _) => Select((_current / PageSize - 1) * PageSize);
-        _next.Click += (_, _) => Select((_current / PageSize + 1) * PageSize);
+        void TurnPage(int step)
+        {
+            Select((_current / PageSize + step) * PageSize);
+            _text.Focus(FocusState.Programmatic);
+        }
+        _prev.Click += (_, _) => TurnPage(-1);
+        _next.Click += (_, _) => TurnPage(1);
         _back.Click += (_, _) => Back();
 
         Add(Row(_text, _search));
@@ -151,10 +169,12 @@ internal sealed partial class GlobalSearchDialog
             {
                 if (_scope == source) return;
                 _scope = source;
-                _details = null; _current = 0; _items = []; _warning = "";
+                ResetSelection();
+                _warning = "";
                 _delay.Stop();
                 Refresh();
                 LoadMissingLibrary();
+                _text.Focus(FocusState.Programmatic);
             };
             nav.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             Grid.SetColumn(tab, i);
@@ -165,22 +185,33 @@ internal sealed partial class GlobalSearchDialog
         reset.Click += (_, _) =>
         {
             _editingFilters = true;
-            _field.SelectedIndex = _type.SelectedIndex = 0;
+            _field.SelectedIndex = _type.SelectedIndex = _favorite.SelectedIndex = _quality.SelectedIndex = 0;
             _year.Text = "";
             _editingFilters = false;
             QueueLocal();
         };
-        foreach (var element in new FrameworkElement[] { _field, _type, _year, reset })
+        foreach (var element in new FrameworkElement[] { _field, _type, _year, _favorite, _quality, reset })
             _filters.Children.Add(element);
-        Add(_filters);
-        _note.MaxLines = 3;
+        _note.MaxLines = 2;
         _note.TextTrimming = TextTrimming.CharacterEllipsis;
-        Add(_note);
-        Add(Row(_sort, _options, _view));
+        _toolbar.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        _toolbar.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        foreach (var control in new FrameworkElement[] { _note, _sort, _options, _view })
+        {
+            _toolbar.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            _toolbar.Children.Add(control);
+        }
+        Add(_toolbar);
+        Add(_filters);
         _status.MaxLines = 3;
         _status.TextTrimming = TextTrimming.CharacterEllipsis;
         Add(_status);
-        Add(_scroller, true);
+        _results.ColumnDefinitions.Add(new ColumnDefinition());
+        _results.ColumnDefinitions.Add(new ColumnDefinition());
+        Grid.SetColumn(_preview, 1);
+        _results.Children.Add(_scroller);
+        _results.Children.Add(_preview);
+        Add(_results, true);
         Add(Row(_page, _back, _prev, _next));
         Resize(root);
     }
@@ -197,24 +228,34 @@ internal sealed partial class GlobalSearchDialog
     {
         if (_disposed) return;
         double width = Math.Clamp(root.Size.Width - 110, 248, 788);
-        double height = Math.Clamp(root.Size.Height - 207, 373, 620);
+        double height = Math.Clamp(root.Size.Height - 207, 320, 706);
         if (_body.Width == width && _body.Height == height) return;
         _body.Width = width; _body.Height = height;
         _compact = width < 585;
-        int columns = width < 470 ? 2 : 4;
+        _sort.Width = _compact ? double.NaN : 155;
+        _toolbar.ColumnDefinitions[0].Width = new GridLength(1, GridUnitType.Star);
+        Grid.SetColumnSpan(_note, _compact ? 4 : 1);
+        for (int i = 1; i <= 3; i++)
+        {
+            var control = (FrameworkElement)_toolbar.Children[i];
+            Grid.SetColumn(control, _compact ? i - 1 : i);
+            Grid.SetRow(control, _compact ? 1 : 0);
+        }
+        int columns = width < 390 ? 2 : width < 700 ? 3 : 6;
         _filters.ColumnDefinitions.Clear();
         _filters.RowDefinitions.Clear();
         for (int i = 0; i < columns; i++)
             _filters.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
-        for (int i = 0; i < 4 / columns; i++) _filters.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
-        for (int i = 0; i < 4; i++)
+        for (int i = 0; i < 6 / columns; i++) _filters.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        for (int i = 0; i < 6; i++)
         {
             var element = (FrameworkElement)_filters.Children[i];
             Grid.SetRow(element, i / columns);
             Grid.SetColumn(element, i % columns);
         }
         _body.RowSpacing = height < 450 ? 4 : 9;
-        _note.MaxLines = _status.MaxLines = height < 430 ? 2 : 3;
+        _status.MaxLines = height < 430 ? 2 : 3;
+        _note.MaxLines = height < 430 ? 1 : 2;
         if (_ready) Render();
     }
 
@@ -222,32 +263,45 @@ internal sealed partial class GlobalSearchDialog
     {
         if (_composing || _details != null || _items.Length == 0 || _delay.IsEnabled) return;
         if (e.Key == VirtualKey.Enter) { e.Handled = true; OpenDetails(_items[_current]); }
-        if (e.Key is VirtualKey.Down or VirtualKey.Up)
+        if (e.Key is VirtualKey.Down or VirtualKey.Up or VirtualKey.PageUp or VirtualKey.PageDown)
         {
             e.Handled = true;
-            Select(_current + (e.Key == VirtualKey.Up ? -1 : 1));
+            Select(_current + (e.Key switch
+            {
+                VirtualKey.Up => -1, VirtualKey.PageUp => -PageSize, VirtualKey.PageDown => PageSize, _ => 1
+            }));
         }
     }
 
-    private SearchQuery ReadQuery() => new(_text.Text.Trim(), (SearchField)Math.Max(0, _field.SelectedIndex),
-        Math.Max(0, _type.SelectedIndex), _year.Text.Trim());
+    private SearchQuery ReadQuery(out string error) => SearchSyntax.Parse(new(_text.Text.Trim(),
+        (SearchField)Math.Max(0, _field.SelectedIndex), Math.Max(0, _type.SelectedIndex), _year.Text.Trim(),
+        Favorite: _favorite.SelectedIndex switch { 1 => true, 2 => false, _ => null },
+        Quality: _quality.SelectedIndex > 0 ? (string)_quality.SelectedItem : ""), out error);
+
+    private void ResetSelection()
+    {
+        _current = 0; _items = []; _details = null; _anchored = false;
+        _shownPage = -1;
+    }
 
     private void QueueLocal()
     {
         if (!_ready || _disposed || _editingFilters || _composing) return;
         _delay.Stop();
         _session.Cancel(clear: true);
-        _current = 0; _items = []; _details = null; _warning = "";
+        ResetSelection();
+        _warning = "";
         Refresh();
-        if ((_scope & SearchSource.Library) != 0) _delay.Start();
+        LoadMissingLibrary();
     }
 
-    // Changing tabs must keep completed remote results. If a request is still
-    // running, its completion will fill the missing local tab without cancelling it.
+    // The local tab can start immediately, even while remote sources are busy.
     private void LoadMissingLibrary()
     {
-        if (_disposed || _composing || _session.Pending != 0 || _session.Batch(SearchSource.Library) != null) return;
-        if (SearchSession.Targets(ReadQuery(), _scope, false) == SearchSource.Library)
+        if (_disposed || _composing || (_session.Pending & SearchSource.Library) != 0 ||
+            _session.Batch(SearchSource.Library) != null) return;
+        var query = ReadQuery(out string error);
+        if (error.Length == 0 && SearchSession.Targets(query, _scope, false) == SearchSource.Library)
             _delay.Start();
     }
 
@@ -263,20 +317,12 @@ internal sealed partial class GlobalSearchDialog
         if (_disposed) return;
         try
         {
-            var query = ReadQuery();
+            var query = ReadQuery(out string error);
             _warning = "";
-            if (query.Year.Length != 0 && (query.Year.Length != 4 || !query.Year.All(char.IsAsciiDigit)))
-            {
-                _warning = "请输入四位年份，或清空年份。";
-                Refresh();
-                return;
-            }
-            if (submitted) Remember(query.Text);
-            _current = 0; _details = null;
-            var scope = _scope;
-            await _session.RunAsync(query, scope, submitted, Refresh);
-            if (!_disposed && _scope != scope && _session.Query == query)
-                LoadMissingLibrary();
+            if (error.Length != 0) { Refresh(); return; }
+            if (submitted) Remember(_text.Text.Trim());
+            _details = null;
+            await _session.RunAsync(query, _scope, submitted, Refresh);
         }
         catch (Exception ex)
         {
@@ -308,9 +354,9 @@ internal sealed partial class GlobalSearchDialog
     private void Refresh()
     {
         if (_disposed || !_ready) return;
-        var query = ReadQuery();
+        var query = ReadQuery(out string error);
         var target = SearchSession.Targets(query, _scope, true);
-        var old = _details ?? _items.ElementAtOrDefault(_current);
+        var old = _details ?? (_anchored ? _items.ElementAtOrDefault(_current) : null);
         _items = _session.Results(_scope, (SearchSort)Math.Max(0, _sort.SelectedIndex));
         if (old != null && _items.Length > 0)
         {
@@ -318,22 +364,26 @@ internal sealed partial class GlobalSearchDialog
                 old.Type > 1 && old.Id.Length > 0 && old.Type == item.Type && old.Id == item.Id);
             if (existing >= 0)
             {
+                if (_details == null && existing != _current) _revealSelection = true;
                 _current = existing;
                 if (_details != null) _details = _items[existing];
             }
         }
         _current = Math.Clamp(_current, 0, Math.Max(0, _items.Length - 1));
-        bool working = (_session.Pending & (SearchSource.Drive | SearchSource.Online)) != 0;
-        _search.Content = working ? "取消" : _scope switch
+        bool working = PendingRemote != 0;
+        var buttonScope = target == 0 || error.Length > 0 ? _scope : target;
+        if (_scope == SearchSource.All && query.Type == 1) buttonScope = SearchSource.Drive;
+        _search.Content = working ? "取消" : buttonScope switch
         {
             SearchSource.Library => "搜本地",
             SearchSource.Drive => "搜网盘",
             SearchSource.Online => "查 TMDB",
             _ => "综合搜索"
         };
-        _search.IsEnabled = working || (target != 0 && query.Text.Length > 0);
+        _search.IsEnabled = working || (error.Length == 0 && target != 0 && _text.Text.Trim().Length > 0);
         _view.Content = _posters ? "切到列表" : "切到海报";
-        _options.Content = query.Year.Length > 0 || query.Type != 0 || query.Field != SearchField.All ? "筛选 •" : "筛选";
+        _options.Content = query.Year.Length > 0 || query.Type != 0 || query.Field != SearchField.All ||
+            query.LocalOnly ? "筛选 •" : "筛选";
         var labels = new List<string>();
         for (int i = 0; i < Tabs.Length; i++)
         {
@@ -345,25 +395,32 @@ internal sealed partial class GlobalSearchDialog
             AutomationProperties.SetName(tab, s == _scope ? name + "，已选择" : name);
             if (s == SearchSource.All || (s & _scope) == 0) continue;
             var batch = _session.Batch(s);
-            string state = (_session.Pending & s) != 0 ? "查询中" :
-                batch == null ? "未查询" : batch.Status.Length > 0
+            if (_scope == SearchSource.All && (target & s) == 0) continue;
+            string state = (target & s) == 0 ? "不适用" : (_session.Pending & s) != 0 ? "查询中" :
+                batch == null ? s == SearchSource.Online && string.IsNullOrWhiteSpace(_config.TmdbApiKey)
+                    ? "未配置" : "待查询" : batch.Status.Length > 0
                 ? (batch.Items.Length > 0 ? batch.Items.Length + " 项 · " : "") + batch.Status
                 : batch.Items.Length + " 项";
             labels.Add(name + " " + state);
         }
-        _status.Text = _warning.Length > 0 ? _warning : string.Join("   /   ", labels);
+        _status.Text = error.Length > 0 ? error : _warning.Length > 0 ? _warning :
+            target == 0 ? SearchSession.UnavailableReason(query, _scope) : string.Join("   /   ", labels);
         ToolTipService.SetToolTip(_status, _status.Text);
         string drive = string.IsNullOrEmpty(_config.Search.DriveRoot) ? "客户端可见视频" : "所选挂载目录";
-        if (target == 0 && query.Text.Length > 0)
-            _note.Text = "当前条件不适用于此来源，请调整年份、类型或匹配字段。";
-        else if (_scope == SearchSource.Library)
-            _note.Text = "只查本地索引，支持拼音、首字母及标签。可在「打开媒体库」中扫描更新。";
-        else if (_scope == SearchSource.Drive)
-            _note.Text = "点击搜索，仅按视频文件名查找" + drive + "。在全局搜索设置中切换范围。";
+        if (error.Length > 0)
+            _note.Text = "多个条件间请用空格分隔。";
+        else if (_scope == SearchSource.Drive || target == SearchSource.Drive)
+            _note.Text = "仅按视频文件名查找" + drive + "，点击「搜网盘」查询。";
         else if (_scope == SearchSource.Online)
-            _note.Text = "点击「查 TMDB」才发送关键词。请在「演员作品」配置 TMDB 凭据。";
+            _note.Text = "点击「查 TMDB」才发送关键词。凭据可在「演员作品」中配置。";
+        else if (query.Text.Length == 0 && !query.LocalOnly)
+            _note.Text = "支持拼音和组合条件，如「类型:电影 年份:2025」。";
+        else if (target == SearchSource.Library)
+            _note.Text = "当前条件只查本地索引。缺少作品时可在媒体库中扫描更新。";
         else
-            _note.Text = "输入只查本地。点击「综合搜索」还会按筛选条件查询" + drive + "和已配置的 TMDB。";
+            _note.Text = (target & SearchSource.Drive) != 0
+                ? "输入只查本地。「综合搜索」还会查" + drive + "和已配置的 TMDB。"
+                : "输入只查本地。「综合搜索」还会查已配置的 TMDB。";
         ToolTipService.SetToolTip(_note, _note.Text);
         Render();
     }

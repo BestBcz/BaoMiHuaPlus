@@ -1,8 +1,10 @@
+using System.Globalization;
+
 namespace BaoMiHuaPlus.Services;
 
 // A session belongs to one dialog. State changes and observer calls run on
-// the caller's UI context. Each query owns its cancellation source, including
-// queries whose client request has not yet acknowledged cancellation.
+// the caller's UI context. Each source owns its request so another tab can
+// start or cancel work without draining a slow provider first.
 internal sealed class SearchSession : IDisposable
 {
     internal delegate Task<SearchBatch> Provider(SearchQuery query, CancellationToken ct);
@@ -10,7 +12,7 @@ internal sealed class SearchSession : IDisposable
     private readonly Dictionary<SearchSource, SearchBatch> _batches = [];
     private readonly CancellationTokenSource _lifetime = new();
     private readonly Lazy<Task<SearchHit[]>>? _catalog;
-    private CancellationTokenSource? _active;
+    private readonly Dictionary<SearchSource, CancellationTokenSource> _active = [];
     internal SearchSource Pending { get; private set; }
     internal SearchQuery? Query { get; private set; }
     internal SearchBatch? Batch(SearchSource source) => _batches.GetValueOrDefault(source);
@@ -41,7 +43,7 @@ internal sealed class SearchSession : IDisposable
     internal static SearchSource Targets(SearchQuery q, SearchSource scope, bool explicitSearch)
     {
         var targets = scope & (explicitSearch ? SearchSource.All : SearchSource.Library);
-        if (string.IsNullOrWhiteSpace(q.Text)) targets &= SearchSource.Library;
+        if (q.LocalOnly || string.IsNullOrWhiteSpace(q.Text)) targets &= SearchSource.Library;
         if (q.Type == 1) targets &= SearchSource.Drive;
         if (q.Type is 2 or 3 || q.Year.Length > 0 || q.Field is SearchField.Director or SearchField.Actor)
             targets &= ~SearchSource.Drive;
@@ -50,51 +52,99 @@ internal sealed class SearchSession : IDisposable
 
     internal void Cancel(bool clear = false)
     {
-        var active = _active;
-        _active = null;
-        Pending = 0;
+        Cancel(SearchSource.All);
         if (clear) { Query = null; _batches.Clear(); }
-        active?.Cancel();
+    }
+
+    internal static string UnavailableReason(SearchQuery query, SearchSource scope)
+    {
+        if (Targets(query, scope, true) != 0) return "";
+        if (query.LocalOnly) return "这些条件只适用于本地索引，请切换到媒体库。";
+        if (query.Type == 1 && (scope & SearchSource.Drive) == 0)
+            return "查找视频文件请切换到网盘。";
+        if (scope == SearchSource.Drive && (query.Year.Length > 0 || query.Type is 2 or 3 ||
+            query.Field is SearchField.Actor or SearchField.Director))
+            return "网盘仅支持文件名，请清除年份、影视类型或演职员筛选。";
+        if (scope == SearchSource.Drive || query.Type == 1) return "请输入视频文件名或其中的关键词。";
+        return "请输入片名或人名后查询 TMDB。";
+    }
+
+    internal void Cancel(SearchSource scope)
+    {
+        lock (_active)
+        {
+            foreach (var source in _providers.Keys)
+            {
+                if ((source & scope) == 0 || !_active.Remove(source, out var request)) continue;
+                Pending &= ~source;
+                request.Cancel();
+            }
+        }
     }
 
     internal async Task RunAsync(SearchQuery query, SearchSource scope, bool explicitSearch, Action changed)
     {
-        Cancel(clear: Query != query);
-        Query = query;
-        using var run = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
-        _active = run;
-        Pending = Targets(query, scope, explicitSearch);
-        var sources = _providers.Keys.Where(s => (Pending & s) != 0).ToArray();
-        foreach (var source in sources) _batches.Remove(source);
+        var started = new Dictionary<SearchSource, CancellationTokenSource>();
         try
         {
-            changed();
-            var requests = sources.Select(Fetch).ToList();
+            lock (_active)
+            {
+                if (Query != query) Cancel(clear: true);
+                Query = query;
+                var targets = Targets(query, scope, explicitSearch);
+                // The library snapshot is fixed for this dialog. Reuse successful
+                // searches, including empty results, but allow failed ones to retry.
+                if (Batch(SearchSource.Library) is { Partial: false } ||
+                    !explicitSearch && (Pending & SearchSource.Library) != 0)
+                    targets &= ~SearchSource.Library;
+                Cancel(targets);
+                foreach (var source in _providers.Keys)
+                {
+                    if ((targets & source) == 0) continue;
+                    _batches.Remove(source);
+                    _active[source] = started[source] = CancellationTokenSource.CreateLinkedTokenSource(_lifetime.Token);
+                    Pending |= source;
+                }
+                changed();
+            }
+            var requests = started.Select(pair => Fetch(pair.Key, pair.Value.Token)).ToList();
             while (requests.Count > 0)
             {
                 var finished = await Task.WhenAny(requests);
                 requests.Remove(finished);
                 var (source, batch) = await finished;
-                if (_active != run || run.IsCancellationRequested) return;
-                _batches[source] = batch;
-                Pending &= ~source;
-                changed();
+                // Distinct RunAsync calls can complete together without a UI
+                // synchronization context. Publish one complete update at a time.
+                lock (_active)
+                {
+                    if (_active.GetValueOrDefault(source) != started[source]) continue;
+                    _active.Remove(source);
+                    Pending &= ~source;
+                    _batches[source] = batch;
+                    changed();
+                }
             }
         }
         finally
         {
-            if (_active == run) { _active = null; Pending = 0; }
+            lock (_active)
+            {
+                foreach (var (source, request) in started)
+                {
+                    if (_active.GetValueOrDefault(source) == request) Cancel(source);
+                    request.Dispose();
+                }
+            }
         }
 
-        async Task<(SearchSource, SearchBatch)> Fetch(SearchSource source)
+        async Task<(SearchSource, SearchBatch)> Fetch(SearchSource source, CancellationToken token)
         {
             SearchBatch batch;
             try
             {
-                var token = run.Token;
                 batch = await Task.Run(() => _providers[source](query, token), token).WaitAsync(token);
             }
-            catch (OperationCanceledException) when (run.IsCancellationRequested) { return (source, new([])); }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { return (source, new([])); }
             catch (Exception ex)
             {
                 // Provider diagnostics can contain an access token, path or search text.
@@ -148,8 +198,16 @@ internal sealed class SearchSession : IDisposable
             SearchSort.Title => visible.OrderBy(r => r.Title, StringComparer.CurrentCultureIgnoreCase),
             SearchSort.Newest => visible.OrderByDescending(r => r.Year, StringComparer.Ordinal),
             SearchSort.Oldest => visible.OrderBy(r => r.Year.Length == 0).ThenBy(r => r.Year, StringComparer.Ordinal),
+            SearchSort.Rating => visible.OrderByDescending(Rating),
+            SearchSort.FavoriteFirst => visible.OrderByDescending(r => r.Favorite != null),
             _ => visible.OrderBy(r => (r.Source & SearchSource.Library) != 0 ? 0 : r.Source == SearchSource.Drive ? 1 : 2)
         }).ToArray();
+
+        // TMDB uses an invariant decimal point. Index entries can be formatted
+        // with the user's culture. Nullable values sort below every numeric vote.
+        static decimal? Rating(SearchHit hit) =>
+            decimal.TryParse(hit.Vote, NumberStyles.Float, CultureInfo.InvariantCulture, out var vote) ||
+            decimal.TryParse(hit.Vote, NumberStyles.Float, CultureInfo.CurrentCulture, out vote) ? vote : null;
 
         static string First(string left, string right) => string.IsNullOrWhiteSpace(left) ? right : left;
         static string[] Join(string[]? a, string[]? b) =>

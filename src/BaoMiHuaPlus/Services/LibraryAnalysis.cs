@@ -4,10 +4,10 @@ using Series = Filmly.Helpers.NtHelperRecord.TVSeries_Detail_RES;
 
 namespace BaoMiHuaPlus.Services;
 
-// Only counts and safe display text leave the analyzer. Provider identifiers
+// Only counts, measured quality labels and safe display text leave the analyzer. Provider identifiers
 // and matching evidence are used temporarily, never included in the report.
 internal sealed record LibraryAnalysis(int FileCount, int VersionGroups, int DuplicateGroups,
-    int MissingCount, string[] Lines)
+    int MissingCount, string[] Lines, string[]? Qualities = null)
 {
     internal static LibraryAnalysis ForMovie(NtHelperRecord.Movies_Detail_RES.Data data)
     {
@@ -99,6 +99,7 @@ internal sealed record LibraryAnalysis(int FileCount, int VersionGroups, int Dup
     {
         private const int Limit = 20;
         private readonly HashSet<string> _ids = new(StringComparer.Ordinal);
+        private readonly HashSet<string> _qualities = new(StringComparer.Ordinal);
         private readonly List<string> _issues = [], _versions = [], _files = [];
         private int _lineCount, _versionsCount, _duplicates, _missing;
 
@@ -128,6 +129,10 @@ internal sealed record LibraryAnalysis(int FileCount, int VersionGroups, int Dup
                     continue;
                 }
                 _ids.Add(key);
+                // Include identified versions even if their display lines are
+                // truncated. Never inspect names or paths for resolution.
+                var quality = PosterFacts.Quality(file);
+                if (quality is "8K" or "4K" or "1440p" or "1080p" or "720p") _qualities.Add(quality);
                 unique.TryAdd(key, file);
             }
 
@@ -159,7 +164,7 @@ internal sealed record LibraryAnalysis(int FileCount, int VersionGroups, int Dup
         {
             var lines = _issues.Concat(_versions).Concat(_files).Take(Limit).ToArray();
             if (_lineCount > Limit) lines[^1] = $"另有 {_lineCount - Limit + 1} 条未展示，请打开作品详情查看。";
-            return new(_ids.Count, _versionsCount, _duplicates, _missing, lines);
+            return new(_ids.Count, _versionsCount, _duplicates, _missing, lines, _qualities.ToArray());
         }
     }
 }

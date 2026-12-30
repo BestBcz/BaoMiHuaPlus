@@ -16,6 +16,7 @@ internal sealed partial class GlobalSearchDialog
     private bool _revealSelection;
     private int _shownPage = -1;
     private bool _showingDetail;
+    private readonly Dictionary<int, Button> _visibleCards = [];
 
     private void Back()
     {
@@ -27,14 +28,40 @@ internal sealed partial class GlobalSearchDialog
 
     private void Select(int index)
     {
+        int previous = _current;
         _current = Math.Clamp(index, 0, Math.Max(0, _items.Length - 1));
+        _anchored = true;
+        if (_visibleCards.TryGetValue(previous, out var old) &&
+            _visibleCards.TryGetValue(_current, out var current))
+        {
+            if (previous == _current) return;
+            old.ClearValue(Control.BackgroundProperty);
+            old.ClearValue(Control.BorderBrushProperty);
+            Highlight(current);
+            current.StartBringIntoView();
+            if (_preview.Visibility == Visibility.Visible) ShowPreview();
+            return;
+        }
         _revealSelection = true;
         Render();
+    }
+
+    private static void Highlight(Button button)
+    {
+        button.BorderBrush = new SolidColorBrush(Color.FromArgb(210, 226, 125, 43));
+        button.Background = new SolidColorBrush(Color.FromArgb(28, 226, 125, 43));
+    }
+
+    private void ShowPreview()
+    {
+        _preview.Content = Details(_items[_current], false);
+        _preview.ChangeView(null, 0, null, true);
     }
 
     private void OpenDetails(SearchHit item)
     {
         Remember(_text.Text.Trim());
+        _anchored = true;
         _details = item;
         _filters.Visibility = Visibility.Collapsed;
         Refresh();
@@ -43,7 +70,15 @@ internal sealed partial class GlobalSearchDialog
     private void Render()
     {
         if (_disposed) return;
+        _visibleCards.Clear();
         bool detail = _details != null;
+        bool split = !detail && _items.Length > 0 && !_posters && !_compact;
+        _results.ColumnSpacing = split ? 14 : 0;
+        _results.ColumnDefinitions[0].Width = new GridLength(43, GridUnitType.Star);
+        _results.ColumnDefinitions[1].Width = new GridLength(split ? 57 : 0, GridUnitType.Star);
+        _preview.Visibility = split ? Visibility.Visible : Visibility.Collapsed;
+        if (split) ShowPreview();
+        else _preview.Content = null;
         int start = _current / PageSize * PageSize;
         _prev.IsEnabled = start > 0;
         _next.IsEnabled = start + PageSize < _items.Length;
@@ -52,7 +87,7 @@ internal sealed partial class GlobalSearchDialog
             ? Visibility.Collapsed : Visibility.Visible;
         _page.Text = detail ? "详情" : _items.Length == 0 ? "" :
             $"{_items.Length} 项   ·   {1 + _current / PageSize} / {1 + (_items.Length - 1) / PageSize}" +
-            (_compact ? "" : "      ↑ ↓ 选择     Enter 详情");
+            (_compact ? "" : "      ↑ ↓ 选择     Enter 详情" + (_items.Length > PageSize ? "     PgUp / PgDn 翻页" : ""));
         var content = new StackPanel { Spacing = 8 };
         if (!detail && _text.Text.Length == 0 && _config.Search is { Remember: true, Recent.Length: > 0 } prefs)
         {
@@ -69,13 +104,18 @@ internal sealed partial class GlobalSearchDialog
         if (_details != null) content.Children.Add(Details(_details, true));
         else if (_items.Length == 0)
         {
-            string message = _session.Pending != 0 ? "正在搜索…" :
-                _session.Query == null || _scope is SearchSource.Drive or SearchSource.Online && _session.Batch(_scope) == null
-                    ? "输入关键词后搜索。"
-                    : _scope is SearchSource.Library or SearchSource.All &&
-                        _session.Batch(SearchSource.Library)?.Items.Length == 0 && _text.Text.Length == 0
-                        ? "还没有匹配的本地记录。浏览作品详情或在媒体库中扫描更新。"
-                        : "当前来源没有可显示的结果，请检查查询状态或调整筛选条件。";
+            var query = ReadQuery(out string error);
+            var target = SearchSession.Targets(query, _scope, true);
+            string message = error.Length > 0 ? "修改上方条件后会自动重新筛选。" :
+                (_session.Pending & _scope) != 0 ? "正在搜索…" :
+                target == 0 ? "" :
+                _scope is SearchSource.Drive or SearchSource.Online && _session.Batch(_scope) == null
+                    ? query.Text.Length == 0 ? "输入关键词后搜索。" : $"点击「{_search.Content}」开始查询。"
+                : _session.Query == null ? "" :
+                _scope is SearchSource.Library or SearchSource.All && _text.Text.Length == 0 &&
+                    query.Type == 0 && query.Year.Length == 0 && !query.LocalOnly
+                    ? "暂无本地记录。请先在媒体库中扫描更新。"
+                    : "没有符合条件的结果。请检查上方查询状态或调整条件。";
             var empty = Text(message, 14, true);
             empty.Margin = new Thickness(8, 18, 8, 8);
             content.Children.Add(empty);
@@ -83,7 +123,7 @@ internal sealed partial class GlobalSearchDialog
         else if (_posters)
         {
             var wall = new Grid { ColumnSpacing = 9, RowSpacing = 10 };
-            int columns = _compact ? 2 : 4;
+            int columns = PosterColumns;
             for (int c = 0; c < columns; c++)
                 wall.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             for (int i = start; i < Math.Min(start + PageSize, _items.Length); i++)
@@ -102,18 +142,7 @@ internal sealed partial class GlobalSearchDialog
             var rows = new StackPanel { Spacing = 5 };
             for (int i = start; i < Math.Min(start + PageSize, _items.Length); i++)
                 rows.Children.Add(ResultButton(i, false));
-            if (_compact) content.Children.Add(rows);
-            else
-            {
-                var split = new Grid { ColumnSpacing = 15 };
-                split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(43, GridUnitType.Star) });
-                split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(57, GridUnitType.Star) });
-                var info = Details(_items[_current], false);
-                Grid.SetColumn(info, 1);
-                split.Children.Add(rows);
-                split.Children.Add(info);
-                content.Children.Add(split);
-            }
+            content.Children.Add(rows);
         }
         int page = _items.Length == 0 ? -1 : start / PageSize;
         double offset = _showingDetail != detail || _shownPage != page || page < 0
@@ -125,10 +154,13 @@ internal sealed partial class GlobalSearchDialog
         _scroller.ChangeView(null, offset, null, true);
     }
 
+    private int PosterColumns => _body.Width < 440 ? 2 : _body.Width < 650 ? 3 : 4;
+
     private Button ResultButton(int index, bool poster)
     {
         var item = _items[index];
         var button = ActionButton("");
+        _visibleCards[index] = button;
         button.HorizontalAlignment = button.HorizontalContentAlignment = HorizontalAlignment.Stretch;
         button.VerticalAlignment = VerticalAlignment.Stretch;
         button.VerticalContentAlignment = VerticalAlignment.Top;
@@ -137,15 +169,14 @@ internal sealed partial class GlobalSearchDialog
         button.BorderThickness = new Thickness(1);
         if (index == _current)
         {
-            button.BorderBrush = new SolidColorBrush(Color.FromArgb(210, 226, 125, 43));
-            button.Background = new SolidColorBrush(Color.FromArgb(28, 226, 125, 43));
+            Highlight(button);
             if (_revealSelection)
                 button.Loaded += (_, _) => button.StartBringIntoView();
         }
         var text = new StackPanel { Spacing = 3, VerticalAlignment = VerticalAlignment.Center };
         if (poster)
         {
-            double width = Math.Clamp((_body.Width - 98) / (_compact ? 2 : 4), 64, 174);
+            double width = Math.Clamp((_body.Width - 16 - (PosterColumns - 1) * 9) / PosterColumns - 14, 64, 180);
             text.Children.Add(Cover(item, width, width * 1.43));
         }
         var name = Text((item.Favorite == null ? "" : "★ ") + item.Title, 14);
@@ -172,9 +203,8 @@ internal sealed partial class GlobalSearchDialog
         button.Click += (_, _) =>
         {
             bool open = poster || _compact || index == _current;
-            _current = index;
-            if (open) OpenDetails(item);
-            else { Render(); _text.Focus(FocusState.Programmatic); }
+            if (open) { _current = index; OpenDetails(item); }
+            else { Select(index); _text.Focus(FocusState.Programmatic); }
         };
         return button;
     }
@@ -227,6 +257,8 @@ internal sealed partial class GlobalSearchDialog
         }
         if (item.Entry?.Analysis is { } data)
         {
+            if (data.Qualities is { Length: > 0 })
+                body.Children.Add(Text("已核实画质  " + string.Join(" · ", data.Qualities), 13));
             body.Children.Add(Text($"索引文件 {data.FileCount} 个 · 多版本 {data.VersionGroups} 组", 12, true));
             if (full)
                 foreach (var line in data.Lines ?? []) body.Children.Add(Text(line, 12, true));

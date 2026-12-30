@@ -7,8 +7,6 @@ namespace BaoMiHuaPlus.Services;
 
 internal static class SearchMatcher
 {
-    private const int Limit = 300;
-
     internal static SearchHit[] Build(IndexedMedia[] media, IReadOnlyDictionary<string, LibraryFavorite> favorites,
         CancellationToken ct)
     {
@@ -34,11 +32,21 @@ internal static class SearchMatcher
         ct.ThrowIfCancellationRequested();
         var terms = Parse(query.Text);
         if (terms.Length == 0 && !string.IsNullOrWhiteSpace(query.Text)) return new([], "请输入片名、姓名或编号。");
+        var director = Parse(query.Director);
+        var actor = Parse(query.Actor);
+        bool missingQuality = false;
+        string condition = query.Quality.Length > 0 ? $"含 {query.Quality} 文件" :
+            director.Length > 0 ? "导演" : actor.Length > 0 ? "演员" : "";
         var matches = new List<(SearchHit Hit, int Score, string Reason)>();
         foreach (var hit in catalog)
         {
             ct.ThrowIfCancellationRequested();
             if (query.Type != 0 && query.Type != hit.Type || query.Year.Length != 0 && query.Year != hit.Year) continue;
+            if (query.Favorite.HasValue && query.Favorite.Value != (hit.Favorite != null)) continue;
+            if (!PersonMatches(hit.Directors, director) || !PersonMatches(hit.Actors, actor)) continue;
+            var labels = hit.Entry?.Analysis?.Qualities;
+            if (query.Quality.Length != 0 && labels != null &&
+                !labels.Contains(query.Quality, StringComparer.OrdinalIgnoreCase)) continue;
             int score = 0;
             string reason = "";
             foreach (var term in terms)
@@ -48,17 +56,34 @@ internal static class SearchMatcher
                 score += match.Score;
                 if (reason.Length == 0 || match.Reason == "近似片名") reason = match.Reason;
             }
-            if (score >= 0) matches.Add((hit, score, reason));
+            if (score < 0) continue;
+            // Only a candidate that matched every other condition could
+            // change the result after refreshing an older index.
+            if (query.Quality.Length != 0 && labels == null) { missingQuality = true; continue; }
+            matches.Add((hit, score, reason.Length > 0 ? reason : condition));
         }
         ct.ThrowIfCancellationRequested();
         var results = matches.OrderByDescending(x => x.Score)
             .ThenBy(x => x.Hit.Title, StringComparer.CurrentCultureIgnoreCase)
             .ThenByDescending(x => x.Hit.Year, StringComparer.Ordinal)
-            .ThenBy(x => x.Hit.Id, StringComparer.Ordinal).Take(Limit)
+            .ThenBy(x => x.Hit.Id, StringComparer.Ordinal)
             .Select(x => x.Reason.Length == 0 ? x.Hit : x.Hit with { Match = x.Reason }).ToArray();
         ct.ThrowIfCancellationRequested();
-        return matches.Count > Limit ? new(results, $"媒体库匹配 {matches.Count} 项，仅显示前 {Limit} 项。", true)
-            : new(results);
+        return missingQuality ? new(results, "部分索引缺少画质，请扫描更新。", true) : new(results);
+    }
+
+    private static bool PersonMatches(string[]? people, Term[] terms)
+    {
+        if (terms.Length == 0) return true;
+        // All parts of a quoted name must belong to a single credit.
+        foreach (string name in people ?? [])
+        {
+            bool match = true;
+            foreach (var term in terms)
+                if (TextScore(name, term) == 0) { match = false; break; }
+            if (match) return true;
+        }
+        return false;
     }
 
     private readonly record struct Term(string Text, bool Roman);
