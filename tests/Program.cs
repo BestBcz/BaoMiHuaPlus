@@ -61,6 +61,7 @@ internal static partial class Program
         PosterBadgePatches.Install(harmony);
         PosterLayoutPatches.Install(harmony);
         ActorFilmographyPatches.Install(harmony);
+        GlobalSearchPatches.Install(harmony);
         ThemeSurfacePatches.Install(harmony);
         SettingsUiPatches.Install(harmony);
         UpdateBannerPatches.Install(harmony);
@@ -84,6 +85,10 @@ internal static partial class Program
         LibraryAnalysisTests();
         await LibraryCatalogTests();
         await LibraryPerformanceTests();
+        SearchMatcherTests();
+        await DriveSearchTests();
+        await OnlineSearchTests();
+        await SearchSessionTests();
         TestPosterHandlers();
         await TestUpdateCheckRecovery();
         await TestUpdater();

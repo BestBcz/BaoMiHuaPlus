@@ -69,6 +69,7 @@ public static class ModBootstrap
             Install("poster_badges", () => PosterBadgePatches.Install(HarmonyInstance));
             Install("poster_layout", () => PosterLayoutPatches.Install(HarmonyInstance));
             Install("actor_index", () => ActorFilmographyPatches.Install(HarmonyInstance));
+            Install("global_search", () => GlobalSearchPatches.Install(HarmonyInstance));
             Install("theme_surfaces", () => ThemeSurfacePatches.Install(HarmonyInstance));
             Install("settings_ui", () => SettingsUiPatches.Install(HarmonyInstance));
             Install("update_banner", () => UpdateBannerPatches.Install(HarmonyInstance));

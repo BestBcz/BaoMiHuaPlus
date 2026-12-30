@@ -640,18 +640,25 @@ public static class ActorFilmographyPatches
         }
     }
 
-    private static async Task LoadPosterThumbAsync(Image img, string url, ImageCacheService.ImageCacheType cacheType)
+    internal static async Task LoadPosterThumbAsync(Image img, string url, ImageCacheService.ImageCacheType cacheType)
     {
         try
         {
             var svc = App.AppImageCacheService;
             if (svc == null) return;
 
+            var weak = new WeakReference<Image>(img);
+            var dispatcher = img.DispatcherQueue;
             void SetFromPath(string path)
             {
-                img.DispatcherQueue?.TryEnqueue(() =>
+                dispatcher?.TryEnqueue(() =>
                 {
-                    try { img.Source = new BitmapImage(new Uri(path)); } catch { }
+                    try
+                    {
+                        if (weak.TryGetTarget(out var target))
+                            target.Source = new BitmapImage { DecodePixelWidth = 360, UriSource = new Uri(path) };
+                    }
+                    catch { }
                 });
             }
 

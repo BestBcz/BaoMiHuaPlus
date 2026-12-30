@@ -159,6 +159,14 @@ public static class ActorIndexService
         }
     }
 
+    // Indexing replaces records. Hold the lock just long enough to capture
+    // references, keeping query matching and transliteration outside it.
+    internal static IndexedMedia[] SearchSnapshot()
+    {
+        var store = GetStore();
+        lock (StoreLock) return store.Media.Values.ToArray();
+    }
+
     internal static LibraryEntry[] LibrarySnapshot()
     {
         var store = GetStore();

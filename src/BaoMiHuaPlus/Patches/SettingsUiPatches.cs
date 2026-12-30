@@ -1209,6 +1209,7 @@ public static class SettingsUiPatches
             new("播放与缓冲", "\uE768", bufSection),
             new("片头片尾", "\uE893", skipSection),
             new("海报墙", "\uEB9F", posterSection),
+            new("全局搜索", "\uE721", SearchSettingsPanel.Create(page)),
             new("演员作品", "\uE716", actorSection),
             new("百度网盘", "\uE753", cloudSection),
             new("缓存与清理", "\uE8B7", dirSection, RefreshDirLabels),
