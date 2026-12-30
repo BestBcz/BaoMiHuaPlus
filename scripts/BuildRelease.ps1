@@ -1,6 +1,6 @@
 ﻿param(
     [string]$DotnetExe = '',
-    [string]$SupportedBaoMiHua = '1.2.6',
+    [string]$SupportedBaoMiHua = '1.2.8',
     [switch]$SkipBuild
 )
 

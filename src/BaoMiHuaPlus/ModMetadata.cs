@@ -11,7 +11,11 @@ public static class ModMetadata
     public const string RepoUrl = "https://github.com/BestBcz/BaoMiHuaPlus";
     public const string ReleasesUrl = "https://github.com/BestBcz/BaoMiHuaPlus/releases";
 
-    public static readonly string[] SupportedBaoMiHuaVersions = ["1.2.6"];
+    public static readonly string[] SupportedBaoMiHuaVersions = ["1.2.6", "1.2.8"];
+
+    // Use the actual client assembly even when hosted by the test runner.
+    internal static bool IsClient128 =>
+        typeof(Filmly.Helpers.NetDiskHelper).Assembly.GetName().Version is { Major: 1, Minor: 2, Build: 8 };
 
     public static string PluginVersion { get; } = ResolvePluginVersion();
 
@@ -36,7 +40,7 @@ public static class ModMetadata
             }
         }
         catch { }
-        return "1.7.1";
+        return "1.8.0";
     }
 
     public static (string ShortVersion, string FullVersion) GetBaoMiHuaVersion()

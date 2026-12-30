@@ -12,8 +12,24 @@ namespace BaoMiHuaPlus.Patches;
 
 public static class UpdateBannerPatches
 {
-    private static readonly FieldInfo? F_ContentGrid = AccessTools.Field(typeof(ShellPage), "mc");
-    private static readonly FieldInfo? F_RootGrid = AccessTools.Field(typeof(ShellPage), "MZ");
+    private static Grid? FindHostGrid(ShellPage page)
+    {
+        // The generated XAML field names changed in 1.2.8. Prefer the public
+        // content slot so both overlays stay clear of the navigation pane.
+        var root = page.Content as Grid ?? (page.Content as Border)?.Child as Grid;
+        var navigation = page.Content as NavigationView ?? root?.Children.OfType<NavigationView>().FirstOrDefault();
+        if (navigation?.Content is Grid content) return content;
+
+        // A wrapped NavigationView can still expose the content grid through
+        // the shell's own frames. Never descend into a navigated page.
+        foreach (var field in typeof(ShellPage).GetFields(BindingFlags.Instance | BindingFlags.Public |
+            BindingFlags.NonPublic | BindingFlags.DeclaredOnly))
+        {
+            if (field.FieldType == typeof(Frame) && field.GetValue(page) is Frame { Parent: Grid host })
+                return host;
+        }
+        return root;
+    }
 
     public static void Install(Harmony harmony)
     {
@@ -37,25 +53,27 @@ public static class UpdateBannerPatches
         __instance.Loaded += (_, _) =>
         {
             if (mounted) return;
-            mounted = true;
-
             try
             {
-                var hostGrid = (F_ContentGrid?.GetValue(__instance) as Grid)
-                            ?? (F_RootGrid?.GetValue(__instance) as Grid);
+                var hostGrid = FindHostGrid(__instance);
                 if (hostGrid == null)
                 {
-                    ModLog.Warn("UpdateBannerPatches: could not locate ShellPage host Grid");
+                    PatchHealthTracker.Record("update_banner", "主界面更新提醒", false,
+                        "ShellPage content grid unavailable", criticalUi: true);
                     return;
                 }
 
                 MountBanner(__instance, hostGrid);
                 MountPosterRetryBanner(__instance, hostGrid);
+                mounted = true;
+                if (PatchHealthTracker.HasCriticalUiFailure)
+                    PatchHealthTracker.Record("update_banner", "主界面更新提醒", true, criticalUi: true);
                 ModLog.Info($"UpdateBannerPatches: mounted top update & poster-retry InfoBars into ShellPage ({hostGrid.GetType().Name})");
                 UpdateService.ScheduleStartupCheck(delayMs: 3500);
             }
             catch (Exception ex)
             {
+                PatchHealthTracker.Record("update_banner", "主界面更新提醒", false, ex.GetType().Name, criticalUi: true);
                 ModLog.Error("UpdateBannerPatches: failed to mount banner", ex);
             }
         };

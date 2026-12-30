@@ -109,6 +109,12 @@ internal sealed partial class GlobalSearchDialog
             string message = error.Length > 0 ? "修改上方条件后会自动重新筛选。" :
                 (_session.Pending & _scope) != 0 ? "正在搜索…" :
                 target == 0 ? "" :
+                (_session.Cancelled & target) != 0 ? "部分查询已取消。可重新搜索，其他来源的状态见上方。" :
+                (target & SearchSource.Online) != 0 &&
+                    _session.Batch(SearchSource.Online) is { Items.Length: 0, Status.Length: > 0 }
+                    ? "请查看上方在线查询提示。可切换到媒体库或网盘继续查找。" :
+                Tabs.Any(t => (t.Item1 & target) != 0 && _session.Batch(t.Item1) is { Partial: true })
+                    ? "查询未完整返回。请检查上方提示后重试。" :
                 _scope is SearchSource.Drive or SearchSource.Online && _session.Batch(_scope) == null
                     ? query.Text.Length == 0 ? "输入关键词后搜索。" : $"点击「{_search.Content}」开始查询。"
                 : _session.Query == null ? "" :
@@ -186,6 +192,8 @@ internal sealed partial class GlobalSearchDialog
         text.Children.Add(name);
         text.Children.Add(Text(Description(item), 12, true));
         var source = Text(Origin(item), 12, true);
+        source.MaxLines = 1;
+        source.TextTrimming = TextTrimming.CharacterEllipsis;
         text.Children.Add(source);
         if (poster) button.Content = text;
         else
@@ -234,6 +242,8 @@ internal sealed partial class GlobalSearchDialog
         }
         if (item.Match.Length > 0 && item.Match != "片名")
             body.Children.Add(Text("匹配 · " + item.Match, 12, true));
+        if (item.Source == SearchSource.Drive && item.LinkedTitle.Length > 0)
+            body.Children.Add(Text($"来自《{item.LinkedTitle}》的文件，按作品片名匹配。", 13));
         if (item.FilePath.Length > 0)
         {
             var path = Text(item.FilePath, 13);
@@ -282,20 +292,38 @@ internal sealed partial class GlobalSearchDialog
                 body.Children.Add(Text("本地索引可能包含已移出的作品，实际可用性以客户端为准。", 12, true));
             }
             if ((item.Source & SearchSource.Online) != 0)
-                body.Children.Add(Text($"在线资料来自 TMDB · {item.Id}。演职员仅展示命中的人物或本地索引记录。", 12, true));
-            var copy = ActionButton(item.Type == 1 ? "复制文件名" : "复制片名");
-            copy.Click += (_, _) =>
             {
-                try
+                body.Children.Add(Text($"在线资料来自 TMDB · {item.Id}。演职员仅展示命中的人物或本地索引记录。", 12, true));
+                if (LibraryCatalog.ValidKey($"{item.Type}:{item.Id}"))
                 {
-                    var data = new DataPackage();
-                    data.SetText(item.Title);
-                    Clipboard.SetContent(data);
-                    copy.Content = "已复制";
+                    string kind = item.Type == 2 ? "movie" : "tv";
+                    body.Children.Add(new HyperlinkButton
+                    {
+                        Content = "在 TMDB 查看作品",
+                        NavigateUri = new Uri($"https://www.themoviedb.org/{kind}/{item.Id}")
+                    });
                 }
-                catch { copy.Content = "复制失败，可直接选中标题"; }
-            };
-            body.Children.Add(copy);
+            }
+            AddCopy(item.Type == 1 ? "复制文件名" : "复制片名", item.Title);
+            if (item.Source == SearchSource.Drive && item.FilePath.Length > 0)
+                AddCopy("复制文件路径", item.FilePath);
+
+            void AddCopy(string label, string value)
+            {
+                var copy = ActionButton(label);
+                copy.Click += (_, _) =>
+                {
+                    try
+                    {
+                        var data = new DataPackage();
+                        data.SetText(value);
+                        Clipboard.SetContent(data);
+                        copy.Content = label + " ✓";
+                    }
+                    catch { copy.Content = "复制失败，可手动选中文字"; }
+                };
+                body.Children.Add(copy);
+            }
         }
         return new Border
         {
@@ -307,7 +335,7 @@ internal sealed partial class GlobalSearchDialog
     private static string Origin(SearchHit item) => item.Source switch
     {
         SearchSource.Library => "本地索引",
-        SearchSource.Drive => "网盘文件",
+        SearchSource.Drive => item.LinkedTitle.Length == 0 ? "网盘文件" : $"关联作品 · {item.LinkedTitle}",
         SearchSource.Online => "TMDB 在线",
         _ => "本地索引 + TMDB"
     };

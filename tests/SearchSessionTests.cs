@@ -139,7 +139,8 @@ internal static partial class Program
             Check(!driveToken.IsCancellationRequested && !onlineToken.IsCancellationRequested &&
                 session.Pending == (drive | online) && session.Batch(library)?.Items.Single() == local,
                 "switching to local results does not wait for or cancel either remote source");
-            session.Cancel(drive);
+            session.Cancel(drive, byUser: true);
+            Check(session.Cancelled == drive, "only explicitly cancelled sources display a cancellation notice");
             Check(driveToken.IsCancellationRequested && !onlineToken.IsCancellationRequested && session.Pending == online,
                 "cancelling one tab leaves the other tab in progress");
             blockedOnline.SetResult(new([remote]));
@@ -148,6 +149,8 @@ internal static partial class Program
             Check(session.Pending == 0 && session.Batch(drive) == null &&
                 session.Results(all, SearchSort.Default).Single().Source == (library | online),
                 "one cancelled provider cannot block its sibling or discard completed results");
+            session.SetIncludeLinkedFiles(true);
+            Check(session.Cancelled == 0, "changing file scope clears the previous cancellation notice");
         }
 
         var firstStarted = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
@@ -211,6 +214,9 @@ internal static partial class Program
                 "clearing the dialog discards query state and visible results");
         }
 
+        await SearchOnlinePageTests();
+        await SearchLinkedFilesTests();
+
         var path = Path.Combine(AppContext.BaseDirectory, $"search-prefs-{Guid.NewGuid():N}.json");
         File.WriteAllText(path, """{"SmartSkip":{"Enabled":true}}""");
         var cfg = ModConfig.Load(path);
@@ -236,5 +242,145 @@ internal static partial class Program
             ModConfig.Load(path).Search is { Posters: false, Remember: false, Recent.Length: 0 } &&
             !File.ReadAllText(path).Contains("TERM5"),
             "switching back to list and disabling history clears persisted queries after unlock");
+    }
+
+    private static async Task SearchOnlinePageTests()
+    {
+        const SearchSource online = SearchSource.Online;
+        const SearchSort sort = SearchSort.Default;
+        var query = new SearchQuery("Fixture", SearchField.Title);
+        var timeout = TimeSpan.FromSeconds(5);
+        var first = new SearchHit(online, 2, "First", "1", "2021");
+        var series = new SearchHit(online, 3, "Series", "1", "2019");
+        var last = new SearchHit(online, 2, "Last", "2", "2020");
+        var pages = new List<int>();
+        var started = new TaskCompletionSource<SearchQuery>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var second = new TaskCompletionSource<SearchBatch>(TaskCreationOptions.RunContinuationsAsynchronously);
+        static Task<SearchBatch> Empty(SearchQuery _, CancellationToken __) => Task.FromResult(new SearchBatch([]));
+        using (var session = new SearchSession(Empty, Empty, (_, _) => Task.FromResult(new SearchBatch([first], NextPage: 2)),
+            (q, page, _) =>
+            {
+                pages.Add(page);
+                started.TrySetResult(q);
+                return pages.Count switch
+                {
+                    1 => second.Task,
+                    2 => Task.FromException<SearchBatch>(new IOException("private-page-error")),
+                    5 => Task.FromResult(new SearchBatch([], "retry", true, page)),
+                    _ => Task.FromResult(new SearchBatch([], NextPage: page + 1))
+                };
+            }))
+        {
+            int changes = 0;
+            void Changed() => Interlocked.Increment(ref changes);
+            await session.LoadMoreOnlineAsync(Changed).WaitAsync(timeout);
+            await session.RunAsync(query, online, true, () => { }).WaitAsync(timeout);
+            var original = session.Results(online, sort);
+            Check(changes == 0 && pages.Count == 0 && ReferenceEquals(original, session.Results(online, sort)),
+                "only explicit pagination can fetch another page and unchanged views reuse the results array");
+            var more = session.LoadMoreOnlineAsync(Changed);
+            var requested = await started.Task.WaitAsync(timeout);
+            await session.LoadMoreOnlineAsync(Changed).WaitAsync(timeout);
+            Check(requested == query && pages.SequenceEqual([2]) && session.Pending == online && changes == 1 &&
+                ReferenceEquals(original, session.Results(online, sort)),
+                "repeated clicks reuse the pending page and keep the existing results visible");
+            second.SetResult(new([first with { Title = "Changed" }, series, last, last], NextPage: 3));
+            await more.WaitAsync(timeout);
+            var merged = session.Results(online, sort);
+            Check(changes == 2 && session.Pending == 0 && !ReferenceEquals(original, merged) &&
+                merged.SequenceEqual([first, series, last]) && session.Batch(online)!.Items.SequenceEqual(merged),
+                "appended pages invalidate the cache and retain the first item for each type and id");
+            var byYear = session.Results(online, SearchSort.Oldest);
+            Check(byYear.SequenceEqual([series, last, first]) && ReferenceEquals(byYear, session.Results(online, SearchSort.Oldest)) &&
+                session.Results(SearchSource.Library, SearchSort.Oldest).Length == 0,
+                "sorting and source changes invalidate the last view");
+            await session.LoadMoreOnlineAsync(Changed).WaitAsync(timeout);
+            Check(session.Batch(online) is { Partial: true, NextPage: 3 } error &&
+                !error.Status.Contains("private-page-error") && error.Items.SequenceEqual(merged),
+                "failed page keeps earlier hits and offers the same page without exposing provider diagnostics");
+            await session.LoadMoreOnlineAsync(Changed).WaitAsync(timeout); // 3
+            await session.LoadMoreOnlineAsync(Changed).WaitAsync(timeout); // 4
+            await session.LoadMoreOnlineAsync(Changed).WaitAsync(timeout); // 5, provider reports a retry
+            Check(session.Batch(online) is { NextPage: 5, Partial: true }, "last page remains retryable after failure");
+            await session.LoadMoreOnlineAsync(Changed).WaitAsync(timeout);
+            await session.LoadMoreOnlineAsync(Changed).WaitAsync(timeout);
+            Check(pages.SequenceEqual([2, 3, 3, 4, 5, 5]) && session.Batch(online)?.NextPage == 0 &&
+                session.Results(online, sort).SequenceEqual(merged),
+                "empty pages retain previous results and a sixth page cannot be requested");
+            bool cleared = false;
+            await session.RunAsync(query, online, true, () =>
+            {
+                if (session.Pending == online) cleared = session.Results(online, sort).Length == 0;
+            }).WaitAsync(timeout);
+            Check(cleared && session.Results(online, sort).SequenceEqual([first]),
+                "restarting the same search invalidates removed pages before the replacement is available");
+        }
+
+        var pageStarted = new TaskCompletionSource<CancellationToken>(TaskCreationOptions.RunContinuationsAsynchronously);
+        var delayedPage = new TaskCompletionSource<SearchBatch>(TaskCreationOptions.RunContinuationsAsynchronously);
+        using (var session = new SearchSession(Empty, Empty,
+            (q, _) => Task.FromResult(q == query ? new SearchBatch([first], NextPage: 2) : new SearchBatch([last])),
+            (_, _, token) => { pageStarted.SetResult(token); return delayedPage.Task; }))
+        {
+            await session.RunAsync(query, online, true, () => { }).WaitAsync(timeout);
+            int changes = 0;
+            var prior = session.LoadMoreOnlineAsync(() => Interlocked.Increment(ref changes));
+            var token = await pageStarted.Task.WaitAsync(timeout);
+            await session.RunAsync(new("Other"), online, true, () => { }).WaitAsync(timeout);
+            await prior.WaitAsync(timeout);
+            delayedPage.SetResult(new([series], NextPage: 3));
+            Check(token.IsCancellationRequested && changes == 1 && session.Batch(online)?.NextPage == 0 &&
+                session.Results(online, sort).SequenceEqual([last]),
+                "a cancelled page cannot append to another query or notify the old observer");
+        }
+    }
+
+    private static async Task SearchLinkedFilesTests()
+    {
+        const SearchSource library = SearchSource.Library, drive = SearchSource.Drive, online = SearchSource.Online;
+        const SearchSource all = SearchSource.All;
+        var query = new SearchQuery("Fixture", IncludeLinkedFiles: false);
+        var timeout = TimeSpan.FromSeconds(5);
+        var start = Enumerable.Range(0, 3).Select(_ => new TaskCompletionSource<CancellationToken>(
+            TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+        var finish = Enumerable.Range(0, 3).Select(_ => new TaskCompletionSource<SearchBatch>(
+            TaskCreationOptions.RunContinuationsAsynchronously)).ToArray();
+        int driveCalls = 0;
+        var file = new SearchHit(drive, 1, "Linked.mkv");
+        using var session = new SearchSession(
+            (_, token) => { start[0].SetResult(token); return finish[0].Task; },
+            (q, token) =>
+            {
+                Interlocked.Increment(ref driveCalls);
+                if (q.IncludeLinkedFiles) return Task.FromResult(new SearchBatch([file]));
+                start[1].SetResult(token);
+                return finish[1].Task;
+            },
+            (_, token) => { start[2].SetResult(token); return finish[2].Task; });
+        session.SetIncludeLinkedFiles(true);
+        Check(session.Query == null, "changing the drive option before a search leaves the session empty");
+        var run = session.RunAsync(query, all, true, () => { });
+        var tokens = await Task.WhenAll(start.Select(x => x.Task)).WaitAsync(timeout);
+        session.SetIncludeLinkedFiles(true);
+        var updated = query with { IncludeLinkedFiles = true };
+        Check(session.Query == updated && driveCalls == 1 && session.Pending == (library | online) &&
+            !tokens[0].IsCancellationRequested && tokens[1].IsCancellationRequested && !tokens[2].IsCancellationRequested,
+            "changing linked files only cancels the pending drive request without submitting a new one");
+        await session.RunAsync(updated, drive, true, () => { }).WaitAsync(timeout);
+        finish[0].SetResult(new([new(library, 2, "Local", "1")]));
+        finish[1].SetResult(new([new(drive, 1, "Old.mkv")]));
+        finish[2].SetResult(new([new(online, 2, "Online", "2")], NextPage: 2));
+        await run.WaitAsync(timeout);
+        var visible = session.Results(all, SearchSort.Default);
+        var local = session.Batch(library);
+        var remote = session.Batch(online);
+        session.SetIncludeLinkedFiles(true);
+        Check(visible.Length == 3 && visible.Contains(file) && ReferenceEquals(visible, session.Results(all, SearchSort.Default)),
+            "the current drive request wins and an unchanged option preserves the view");
+        session.SetIncludeLinkedFiles(false);
+        Check(session.Query == query && driveCalls == 2 && session.Batch(drive) == null &&
+            ReferenceEquals(local, session.Batch(library)) && ReferenceEquals(remote, session.Batch(online)) &&
+            session.Results(all, SearchSort.Default).Length == 2,
+            "changing linked files discards the cached drive results but preserves both other batches");
     }
 }

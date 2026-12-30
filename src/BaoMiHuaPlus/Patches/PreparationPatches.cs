@@ -14,12 +14,18 @@ internal static class PreparationPatches
 {
     private static long _nextId;
     private static readonly AsyncLocal<Preparation?> Current = new();
+    private static readonly AsyncLocal<OriginalCall?> Original = new();
     private static readonly AsyncLocal<PlayRelatedInfo?> Retrying = new();
     private static readonly ConditionalWeakTable<MediaViewModel, Preparation> Models = new();
     private static readonly ConditionalWeakTable<PlaybackItem, Source> Items = new();
     internal static bool CanDetectRetry { get; private set; }
 
     internal sealed record Source(Preparation? Timing, bool Original);
+    private sealed class OriginalCall(Preparation scope)
+    {
+        internal readonly Preparation Scope = scope;
+        internal long SubtitleStart = -1;
+    }
     internal sealed class Preparation(PlayRelatedInfo info)
     {
         internal readonly PlayRelatedInfo Info = info;
@@ -62,8 +68,19 @@ internal static class PreparationPatches
             var type = typeof(NetDiskHelper).GetNestedType("a", BindingFlags.NonPublic)
                 ?? throw new TypeLoadException("Baidu provider");
             var original = AccessTools.DeclaredMethod(type, "CreateNewMediaViewModel", [typeof(PlayRelatedInfo)]);
+            if (original?.ReturnType != typeof(Task<ModelResult>) || original.IsStatic)
+                throw new MissingMethodException("Baidu original resolution");
+            if (type.Assembly.GetName().Version == new Version(1, 2, 8, 0))
+            {
+                // The 1.2.8 external subtitle loader runs in the background,
+                // after the model already exists. It is no longer a start marker.
+                var subtitles = SubtitleMethod(type) ?? throw new MissingMethodException("Baidu original subtitles");
+                group.Add(subtitles, nameof(MarkOriginalSubtitles));
+                group.Add(original, nameof(BeginOriginal), nameof(EndOriginal));
+                return;
+            }
             var external = AccessTools.DeclaredMethod(type, "A", [typeof(string), typeof(string), typeof(PlayRelatedInfo)]);
-            if (original?.ReturnType != typeof(Task<ModelResult>) || external?.IsStatic != true
+            if (type.Assembly.GetName().Version != new Version(1, 2, 6, 0) || external?.IsStatic != true
                 || !typeof(Task).IsAssignableFrom(external.ReturnType)) throw new MissingMethodException("Baidu original resolution");
             group.Add(external, nameof(AddressReady));
             group.Add(original, postfix: nameof(ObserveOriginal));
@@ -71,13 +88,15 @@ internal static class PreparationPatches
         PatchGroup.Install(harmony, typeof(PreparationPatches), "subtitle_merge", "百度字幕请求合并", group =>
         {
             var type = typeof(NetDiskHelper).GetNestedType("a", BindingFlags.NonPublic);
-            var subtitles = type?.GetMethods(BindingFlags.Instance | BindingFlags.Public).SingleOrDefault(m =>
-                m.ReturnType == typeof(Task<SubtitleResult>) &&
-                m.GetParameters().Select(p => p.ParameterType).SequenceEqual(
-                    [typeof(NtHelperRecord.GetDriveAllTokens_RES.Baidu_credentials), typeof(PlayRelatedInfo)]));
-            group.Add(subtitles, nameof(BeforeSubtitles), nameof(AfterSubtitles));
+            group.Add(SubtitleMethod(type), nameof(BeforeSubtitles), nameof(AfterSubtitles));
         });
     }
+
+    private static MethodInfo? SubtitleMethod(Type? type) =>
+        type?.GetMethods(BindingFlags.Instance | BindingFlags.Public | BindingFlags.DeclaredOnly).SingleOrDefault(m =>
+            m.ReturnType == typeof(Task<SubtitleResult>) &&
+            m.GetParameters().Select(p => p.ParameterType).SequenceEqual(
+                [typeof(NtHelperRecord.GetDriveAllTokens_RES.Baidu_credentials), typeof(PlayRelatedInfo)]));
 
     // The host starts the original and alternate resolution tasks in this async context.
     // Restoring the previous value immediately after Task creation isolates overlapping plays.
@@ -116,6 +135,44 @@ internal static class PreparationPatches
             if (scope.AddressMs >= 0)
                 scope.OriginalSubtitleMs = Environment.TickCount64 - scope.Start - scope.AddressMs;
         }
+    }
+
+    // 1.2.8 checks the address response and file list, awaits AI subtitles,
+    // constructs the original model, then schedules external subtitles. Both
+    // original and alternate streams call the same AI method with the same info.
+    // Capture the original task's execution context only, even on a merged call.
+    private static void BeginOriginal(PlayRelatedInfo __0, out OriginalCall? __state)
+    {
+        __state = Original.Value;
+        Original.Value = Current.Value is { } scope && ReferenceEquals(scope.Info, __0) ? new(scope) : null;
+    }
+
+    private static void MarkOriginalSubtitles(PlayRelatedInfo __1)
+    {
+        if (Original.Value is { } call && ReferenceEquals(Current.Value, call.Scope) &&
+            ReferenceEquals(call.Scope.Info, __1))
+            Interlocked.CompareExchange(ref call.SubtitleStart, Environment.TickCount64, -1);
+    }
+
+    private static void EndOriginal(OriginalCall? __state, ref Task<ModelResult> __result)
+    {
+        var call = Original.Value;
+        Original.Value = __state;
+        if (call != null && __result != null) __result = ConfirmOriginal(__result, call);
+    }
+
+    private static async Task<ModelResult> ConfirmOriginal(Task<ModelResult> task, OriginalCall call)
+    {
+        var result = await task.ConfigureAwait(false);
+        long marker = Interlocked.Read(ref call.SubtitleStart);
+        var scope = call.Scope;
+        // A successful model confirms the returned address was usable. A
+        // failed original branch must never qualify another stream for pooling.
+        if (marker >= scope.Start && result.Success && result.Model != null &&
+            ReferenceEquals(result.Model.PlayRelatedInfo, scope.Info) &&
+            Interlocked.CompareExchange(ref scope.AddressMs, marker - scope.Start, -1) == -1)
+            scope.OriginalSubtitleMs = Environment.TickCount64 - marker;
+        return result;
     }
 
     private static async Task<ModelResult> ObserveModel(Task<ModelResult> task, Preparation scope)

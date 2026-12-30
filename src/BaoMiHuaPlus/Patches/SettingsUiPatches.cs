@@ -19,9 +19,15 @@ namespace BaoMiHuaPlus.Patches;
 
 public static class SettingsUiPatches
 {
-    private static readonly FieldInfo? F_ScrollViewer = AccessTools.Field(typeof(SettingsPage), "Mm");
-    private static readonly FieldInfo? F_AboutExpander = AccessTools.Field(typeof(SettingsPage), "Mr");
-    private static readonly FieldInfo? F_HwAccelSwitch = AccessTools.Field(typeof(SettingsPage), "MT");
+    private static readonly FieldInfo? F_ScrollViewer = SettingsField<ScrollViewer>("Mm", "MN");
+    private static readonly FieldInfo? F_AboutExpander = SettingsField<Expander>("Mr", "MS");
+    private static readonly FieldInfo? F_HwAccelSwitch = SettingsField<ToggleSwitch>("MT", "MU");
+
+    private static FieldInfo? SettingsField<T>(string legacy, string current)
+    {
+        var field = AccessTools.DeclaredField(typeof(SettingsPage), ModMetadata.IsClient128 ? current : legacy);
+        return field is { IsStatic: false } && field.FieldType == typeof(T) ? field : null;
+    }
 
     public static void Install(Harmony harmony)
     {
@@ -32,7 +38,9 @@ public static class SettingsUiPatches
             return;
         }
         harmony.Patch(ctor, postfix: new HarmonyMethod(typeof(SettingsUiPatches), nameof(PostfixSettingsPageCtor)));
-        PatchHealthTracker.Record("settings_ui", "设置页增强面板", true, criticalUi: true);
+        bool anchors = F_ScrollViewer != null && F_AboutExpander != null;
+        PatchHealthTracker.Record("settings_ui", "设置页增强面板", anchors,
+            anchors ? "" : "SettingsPage ScrollViewer/Expander binding", criticalUi: true);
     }
 
     private static void PostfixSettingsPageCtor(SettingsPage __instance)
@@ -73,8 +81,8 @@ public static class SettingsUiPatches
     {
         var sv = F_ScrollViewer?.GetValue(page) as ScrollViewer;
 
-        DependencyObject? anchor = (F_AboutExpander?.GetValue(page) as DependencyObject)
-                                ?? (F_HwAccelSwitch?.GetValue(page) as DependencyObject);
+        DependencyObject? anchor = (DependencyObject?)(F_AboutExpander?.GetValue(page) as Expander)
+                                ?? (F_HwAccelSwitch?.GetValue(page) as ToggleSwitch);
         if (anchor != null)
         {
             StackPanel? topVerticalSp = null;
@@ -731,6 +739,7 @@ public static class SettingsUiPatches
 
         var dirInfoText = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap };
         var diskUsageText = new TextBlock { FontSize = 12, TextWrapping = TextWrapping.Wrap };
+        var cacheNotice = new TextBlock { FontSize = 13, TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
         dirInfoText.Opacity = 0.8;
         diskUsageText.Opacity = 0.72;
 
@@ -741,7 +750,13 @@ public static class SettingsUiPatches
             string tempDir = Environment.GetEnvironmentVariable("TEMP") ?? "";
             string imgDir = CachePathPatches.GetCurrentImgCacheRoot();
             dirInfoText.Text = string.IsNullOrEmpty(cfg.CacheDirectory)
-                ? $"默认目录：{imgDir}" : $"当前目录：{cfg.CacheDirectory}";
+                ? $"默认目录：{imgDir}" : $"设置目录：{cfg.CacheDirectory}";
+            if (cacheNotice.Visibility == Visibility.Collapsed &&
+                PatchHealthTracker.GetSnapshot().Any(item => item.Id == "cache_path" && !item.Ok))
+            {
+                cacheNotice.Text = "缓存目录上次应用失败，请检查写入权限后重新选择目录。";
+                cacheNotice.Visibility = Visibility.Visible;
+            }
             diskUsageText.Text = "正在统计缓存…";
             RefreshHeaderSummary();
             try
@@ -753,29 +768,31 @@ public static class SettingsUiPatches
             catch (Exception ex) { ModLog.Error("Cache statistics failed", ex); }
         }
 
-        void ChangeCacheDirectory(string directory)
-        {
-            var previous = cfg.CacheDirectory;
-            cfg.CacheDirectory = directory;
-            if (!SaveSettings())
-            {
-                cfg.CacheDirectory = previous;
-                diskUsageText.Text = "未能保存设置，缓存目录保持不变。";
-                return;
-            }
-            CachePathPatches.ApplyAllCachePaths(rescanImgCache: true);
-            RefreshDirLabels();
-        }
         var btnChoose = new Button { Content = "选择文件夹" };
-        btnChoose.Click += (_, _) =>
+        var btnReset = new Button { Content = "恢复默认" };
+        async Task ChangeCacheDirectory(string directory)
+        {
+            ++dirGeneration;
+            btnChoose.IsEnabled = btnReset.IsEnabled = false;
+            cacheNotice.Text = "正在检查缓存目录并刷新海报索引…";
+            cacheNotice.Visibility = Visibility.Visible;
+            try
+            {
+                var error = await CachePathPatches.ChangeDirectoryAsync(directory, SaveSettings);
+                cacheNotice.Text = error ?? "";
+                cacheNotice.Visibility = error == null ? Visibility.Collapsed : Visibility.Visible;
+                RefreshDirLabels();
+            }
+            finally { btnChoose.IsEnabled = btnReset.IsEnabled = true; }
+        }
+        btnChoose.Click += async (_, _) =>
         {
             nint hwnd = App.MainWindow != null ? WindowNative.GetWindowHandle(App.MainWindow) : IntPtr.Zero;
             var picked = FolderDialogHelper.PickFolder(hwnd, "选择 BaoMiHua+ 缓存目录", cfg.CacheDirectory);
-            if (!string.IsNullOrEmpty(picked)) ChangeCacheDirectory(picked);
+            if (!string.IsNullOrEmpty(picked)) await ChangeCacheDirectory(picked);
         };
 
-        var btnReset = new Button { Content = "恢复默认" };
-        btnReset.Click += (_, _) => ChangeCacheDirectory(string.Empty);
+        btnReset.Click += async (_, _) => await ChangeCacheDirectory(string.Empty);
 
         var btnOpen = new Button { Content = "打开目录" };
         btnOpen.Click += (_, _) =>
@@ -818,6 +835,7 @@ public static class SettingsUiPatches
         var btnRetryPosters = new Button { Content = FormatRetryPosterBtn(PosterWallPatches.PendingFailedCount) };
 
         dirSection.Children.Add(dirInfoText);
+        dirSection.Children.Add(cacheNotice);
         dirSection.Children.Add(diskUsageText);
         dirSection.Children.Add(Actions(btnChoose, btnOpen, btnReset));
         dirSection.Children.Add(Actions(btnClean, btnScrubPosters));
@@ -1145,18 +1163,25 @@ public static class SettingsUiPatches
             }
         };
 
-        var tmdbKeyBox = new TextBox
+        var tmdbKeyBox = new PasswordBox
         {
             Header = "TMDB 凭据（可选）", PlaceholderText = "v3 Key 或 v4 Token",
-            Text = cfg.TmdbApiKey,
+            Password = cfg.TmdbApiKey ?? "",
+            PasswordRevealMode = PasswordRevealMode.Hidden,
             HorizontalAlignment = HorizontalAlignment.Stretch
         };
-        var tmdbSaveBtn = new Button { Content = "保存 Key" };
-        tmdbKeyBox.TextChanged += (_, _) => tmdbSaveBtn.Content = "保存 Key";
+        var tmdbSaveBtn = new Button { Content = "保存凭据" };
+        tmdbKeyBox.PasswordChanged += (_, _) => tmdbSaveBtn.Content = "保存凭据";
         tmdbSaveBtn.Click += (_, _) =>
         {
-            var previous = cfg.TmdbApiKey;
-            cfg.TmdbApiKey = tmdbKeyBox.Text?.Trim() ?? string.Empty;
+            var credential = tmdbKeyBox.Password.Trim();
+            if (OnlineSearch.CredentialError(credential, allowEmpty: true) != null)
+            {
+                tmdbSaveBtn.Content = "凭据格式有误，未保存";
+                return;
+            }
+            var previous = cfg.TmdbApiKey ?? "";
+            cfg.TmdbApiKey = credential;
             if (!SaveSettings())
             {
                 cfg.TmdbApiKey = previous;
@@ -1169,6 +1194,11 @@ public static class SettingsUiPatches
         actorSection.Children.Add(idxStatus);
         actorSection.Children.Add(idxScanBtn);
         actorSection.Children.Add(ActionField(tmdbKeyBox, tmdbSaveBtn));
+        actorSection.Children.Add(new TextBlock
+        {
+            Text = "凭据保存在本机 config.json 中，请勿分享此文件。保存后可到「全局搜索」测试连接。",
+            TextWrapping = TextWrapping.Wrap, FontSize = 12, Opacity = 0.78
+        });
 
         // ============================================================
         // 7. Footer (paths & open mod dir)
@@ -1329,7 +1359,7 @@ public static class SettingsUiPatches
     private static string FormatMaxBufLabel(int sec)
         => $"最大提前缓冲时长：{sec} 秒（{sec / 60.0:F1} 分钟）";
 
-    private static Grid ActionField(TextBox field, Button action)
+    private static Grid ActionField(FrameworkElement field, Button action)
     {
         var row = new Grid { ColumnSpacing = 8 };
         row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });

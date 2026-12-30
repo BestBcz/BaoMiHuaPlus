@@ -43,9 +43,38 @@ internal static partial class Program
             NativeSmoke(path, fixtureDir, variant);
             return;
         }
+        if (args is ["--tmdb-network"])
+        {
+            // Explicit opt-in only. Never load the user's token or send keywords.
+            var response = await OnlineSearch.TestConnectionAsync("", CancellationToken.None);
+            Console.WriteLine(response);
+            Check(response.StartsWith("TMDB 服务已响应，尚未配置凭据。", StringComparison.Ordinal),
+                "TMDB reachable without credentials (no authorized search)");
+            return;
+        }
+        if (args is ["--search"])
+        {
+            VerifySearchHost();
+            await RunSearchTests();
+            Console.WriteLine($"Search only: {_count} checks passed");
+            return;
+        }
         VerifyHost();
         await RunTests();
         Console.WriteLine($"All {_count} checks passed");
+    }
+
+    // Resolve client types only after the host resolver has been installed in Run.
+    private static void VerifySearchHost()
+    {
+        Console.WriteLine($"Search only, host {typeof(NetDiskHelper).Assembly.GetName().Version}");
+        var harmony = new Harmony("local.baomihua.tests.search");
+        GlobalSearchPatches.Install(harmony);
+        SettingsUiPatches.Install(harmony);
+        var hooks = PatchHealthTracker.GetSnapshot();
+        Check(hooks.Any(x => x.Id == "global_search" && x.Ok) &&
+              hooks.Any(x => x.Id == "settings_ui" && x.Ok) && !PatchHealthTracker.HasFailures,
+            "search and settings hooks");
     }
 
     private static void VerifyHost()
@@ -70,6 +99,14 @@ internal static partial class Program
         Check(!PatchHealthTracker.HasFailures, "Harmony hook compatibility");
     }
 
+    private static async Task RunSearchTests()
+    {
+        SearchMatcherTests();
+        await DriveSearchTests();
+        await OnlineSearchTests();
+        await SearchSessionTests();
+    }
+
     private static async Task RunTests()
     {
         TestConfigRecovery();
@@ -85,10 +122,7 @@ internal static partial class Program
         LibraryAnalysisTests();
         await LibraryCatalogTests();
         await LibraryPerformanceTests();
-        SearchMatcherTests();
-        await DriveSearchTests();
-        await OnlineSearchTests();
-        await SearchSessionTests();
+        await RunSearchTests();
         TestPosterHandlers();
         await TestUpdateCheckRecovery();
         await TestUpdater();
@@ -97,6 +131,7 @@ internal static partial class Program
         TestMetrics();
         PlaybackRefreshTests();
         await TestPreparation();
+        await CachePreparationTests();
         await TestsOnDisk();
         await TestPosters();
     }

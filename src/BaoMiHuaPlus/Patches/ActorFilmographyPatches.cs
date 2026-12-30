@@ -22,11 +22,20 @@ namespace BaoMiHuaPlus.Patches;
 
 public static class ActorFilmographyPatches
 {
-    private static readonly FieldInfo? F_FilmActorListBox = AccessTools.Field(typeof(FilmVideoDetailPage), "GV");
-    private static readonly FieldInfo? F_FilmDetailData = AccessTools.Field(typeof(FilmVideoDetailPage), "GJ");
+    // 1.2.8 reused both former ListBox names for ScrollViewers. A name match
+    // alone must not mark the actor UI as working.
+    private static readonly FieldInfo? F_FilmActorListBox = DetailField<FilmVideoDetailPage, ListBox>("GV", "Gv");
+    private static readonly FieldInfo? F_FilmDetailData =
+        DetailField<FilmVideoDetailPage, NtHelperRecord.Movies_Detail_RES.Data>("GJ", "Gj");
+    private static readonly FieldInfo? F_TvActorListBox = DetailField<TVSeriesVideoDetailPage, ListBox>("np", "nQ");
+    private static readonly FieldInfo? F_TvDetailData =
+        DetailField<TVSeriesVideoDetailPage, NtHelperRecord.TVSeries_Detail_RES.Data>("Nu", "NV");
 
-    private static readonly FieldInfo? F_TvActorListBox = AccessTools.Field(typeof(TVSeriesVideoDetailPage), "np");
-    private static readonly FieldInfo? F_TvDetailData = AccessTools.Field(typeof(TVSeriesVideoDetailPage), "Nu");
+    private static FieldInfo? DetailField<TPage, TValue>(string legacy, string current)
+    {
+        var field = AccessTools.DeclaredField(typeof(TPage), ModMetadata.IsClient128 ? current : legacy);
+        return field is { IsStatic: false } && field.FieldType == typeof(TValue) ? field : null;
+    }
 
     private static bool _dialogOpen;
 
@@ -529,11 +538,12 @@ public static class ActorFilmographyPatches
 
                 // TMDB section
                 tmdbPanel.Children.Clear();
-                if (string.IsNullOrWhiteSpace(ModConfig.Current.TmdbApiKey))
+                if (OnlineSearch.CredentialError(ModConfig.Current.TmdbApiKey) != null)
                 {
-                    var keyBox = new TextBox
+                    var keyBox = new PasswordBox
                     {
                         PlaceholderText = "粘贴免费的 TMDB API Key (v3 或 v4 Token) 后点加载",
+                        PasswordRevealMode = PasswordRevealMode.Hidden,
                         Width = 420
                     };
                     var saveKeyBtn = new Button { Content = "保存并加载" };
@@ -545,8 +555,13 @@ public static class ActorFilmographyPatches
                     };
                     saveKeyBtn.Click += async (_, _) =>
                     {
-                        var val = keyBox.Text?.Trim() ?? string.Empty;
-                        if (string.IsNullOrEmpty(val)) return;
+                        var val = keyBox.Password.Trim();
+                        if (OnlineSearch.CredentialError(val) is { } error)
+                        {
+                            saveError.Text = error;
+                            saveError.Visibility = Visibility.Visible;
+                            return;
+                        }
                         var cfg = ModConfig.Current;
                         var oldKey = cfg.TmdbApiKey;
                         cfg.TmdbApiKey = val;
@@ -557,6 +572,7 @@ public static class ActorFilmographyPatches
                             saveError.Visibility = Visibility.Visible;
                             return;
                         }
+                        keyBox.Password = "";
                         await RefreshListsAsync();
                     };
                     var row = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };

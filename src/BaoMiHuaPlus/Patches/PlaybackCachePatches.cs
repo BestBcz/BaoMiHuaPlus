@@ -70,26 +70,43 @@ public static class PlaybackCachePatches
     private static Kernel Native(object wrapper) => Kernels.GetValue(wrapper, _ => new());
     private static SeekInput Input(object owner) => Inputs.GetValue(owner, _ => new());
 
+    // Private names are case-sensitive and can be reused for unrelated types
+    // in a new build. Bind only the known layout of the loaded player assembly.
+    private static readonly string? PlayerVersion = typeof(MediaPlayerKitPlayer).Assembly.GetName().Version?.ToString(3);
+    private static string? HostName(string v126, string v128) => PlayerVersion switch
+    {
+        "1.2.6" => v126,
+        "1.2.8" => v128,
+        _ => null
+    };
+
+    private static FieldInfo? HostField(Type owner, string v126, string v128) =>
+        HostName(v126, v128) is { } name ? owner.GetField(name, BindingFlags.DeclaredOnly |
+            BindingFlags.Public | BindingFlags.NonPublic | BindingFlags.Instance) : null;
+
     private static FieldInfo? _optMinBuf, _optResumeBuf, _optMaxBuf;
     private static MethodInfo? _mNativeGetTime;
-    private static readonly FieldInfo? F_NativeWrapper = AccessTools.Field(typeof(MediaPlayerKitPlayer), "BxT");
-    private static readonly FieldInfo? F_StatsLock = AccessTools.Field(typeof(MediaPlayerKitPlayer), "BYh");
-    private static readonly FieldInfo? F_BufferedSec = AccessTools.Field(typeof(MediaPlayerKitPlayer), "BYk");
-    private static readonly FieldInfo? F_Down = AccessTools.Field(typeof(MediaPlayerKitPlayer), "BYJ");
-    private static readonly FieldInfo? F_Need = AccessTools.Field(typeof(MediaPlayerKitPlayer), "BYj");
-    private static readonly FieldInfo? F_SeekManager = AccessTools.Field(typeof(SeekBarViewModel), "Tc");
-    private static readonly FieldInfo? F_SeekPlayer = AccessTools.Field(typeof(SeekBarMediaManager), "adw");
-    private static readonly FieldInfo? F_ElementModel = AccessTools.Field(typeof(PlayerElement), "acg");
-    private static readonly FieldInfo? F_Software = AccessTools.Field(typeof(MediaPlayerKitPlayer), "Bxu");
+    private static readonly FieldInfo? F_NativeWrapper = HostField(typeof(MediaPlayerKitPlayer), "BxT", "baD");
+    // The network event updates these together. GetTelemetrySnapshot reads
+    // download speed under this lock and the HUD compares it to required speed.
+    private static readonly FieldInfo? F_StatsLock = HostField(typeof(MediaPlayerKitPlayer), "BYh", "baS");
+    private static readonly FieldInfo? F_BufferedSec = HostField(typeof(MediaPlayerKitPlayer), "BYk", "baV");
+    private static readonly FieldInfo? F_Down = HostField(typeof(MediaPlayerKitPlayer), "BYJ", "bat");
+    private static readonly FieldInfo? F_Need = HostField(typeof(MediaPlayerKitPlayer), "BYj", "baU");
+    private static readonly FieldInfo? F_SeekManager = HostField(typeof(SeekBarViewModel), "Tc", "TL");
+    private static readonly FieldInfo? F_SeekPlayer = HostField(typeof(SeekBarMediaManager), "adw", "aFN");
+    private static readonly FieldInfo? F_ElementModel = HostField(typeof(PlayerElement), "acg", "adX");
+    // Initialized from !EnableHardwareDecoding and set by the fallback before recreation.
+    private static readonly FieldInfo? F_Software = HostField(typeof(MediaPlayerKitPlayer), "Bxu", "bae");
     private static bool _eventsReady, _canReplay;
 
     // Reflection caches for PlayerElement HUD
-    private static readonly FieldInfo? F_HudBorder = AccessTools.Field(typeof(PlayerElement), "acK");
+    private static readonly FieldInfo? F_HudBorder = HostField(typeof(PlayerElement), "acK", "aEa");
     private static readonly MethodInfo? M_HudStart = AccessTools.Method(typeof(PlayerElement), "a", Type.EmptyTypes);
     private static readonly MethodInfo? M_HudStop = AccessTools.Method(typeof(PlayerElement), "B", Type.EmptyTypes);
 
     // Reflection cache for SeekBar Slider
-    private static readonly FieldInfo? F_SeekSlider = AccessTools.Field(typeof(SeekBar), "aDP");
+    private static readonly FieldInfo? F_SeekSlider = HostField(typeof(SeekBar), "aDP", "aef");
 
     private static readonly Regex PolicyRegex = new(
         @"已缓存不足\s*\d+\s*秒会暂停等待，重新缓存满\s*\d+\s*秒后继续播放，最多提前缓存\s*\d+\s*秒",
@@ -99,19 +116,23 @@ public static class PlaybackCachePatches
     {
         bool Group(string id, string name, Action<PatchGroup> setup) =>
             PatchGroup.Install(harmony, typeof(PlaybackCachePatches), id, name, setup);
-        var options = baoMiHuaAsm.GetType("a.aI");
-        var native = baoMiHuaAsm.GetType("a.ai");
         var player = typeof(MediaPlayerKitPlayer);
+        Type? HostType(string v126, string v128) => baoMiHuaAsm == player.Assembly &&
+            HostName(v126, v128) is { } name ? baoMiHuaAsm.GetType(name) : null;
+        var options = HostType("a.aI", "a.aN");
+        var native = HostType("a.ai", "a.an");
         Group("playback_buffer", "播放预缓冲策略", group =>
         {
             if (options == null || native == null) throw new TypeLoadException("PlayerKit options");
-            _optMinBuf = AccessTools.Field(options, "VJ");
-            _optResumeBuf = AccessTools.Field(options, "Vj");
-            _optMaxBuf = AccessTools.Field(options, "VK");
-            if (new[] { _optMinBuf, _optResumeBuf, _optMaxBuf }.Any(f => f?.FieldType != typeof(int)))
+            // A(int), a(int), B(int) receive the host's 2/8/120 second defaults.
+            _optMinBuf = HostField(options, "VJ", "vJ");
+            _optResumeBuf = HostField(options, "Vj", "vj");
+            _optMaxBuf = HostField(options, "VK", "vK");
+            if (new[] { _optMinBuf, _optResumeBuf, _optMaxBuf }.Any(f => f == null || f.FieldType != typeof(int) || f.IsInitOnly))
                 throw new MissingFieldException("Buffer thresholds");
             var method = AccessTools.DeclaredMethod(native, "A", [options]);
-            if (method?.ReturnType != native) throw new MissingMethodException("PlayerKit create");
+            if (method?.ReturnType != native || !method.IsStatic || F_NativeWrapper?.FieldType != native)
+                throw new MissingMethodException("PlayerKit create");
             group.Add(method, nameof(PrefixCreateNativePlayer), nameof(AfterCreate));
         });
         _eventsReady = Group("playback_events", "起播、跳转和卡顿统计", group =>
@@ -126,15 +147,20 @@ public static class PlaybackCachePatches
         Group("baidu_streampool", "网盘流池与加载计时", group =>
         {
             if (native == null) throw new TypeLoadException("PlayerKit");
-            group.Add(AccessTools.DeclaredMethod(native, "A", [typeof(string), typeof(string), typeof(string), typeof(bool)]),
-                nameof(PrefixLoadMediaEx), nameof(AfterLoad));
+            var load = AccessTools.DeclaredMethod(native, "A", [typeof(string), typeof(string), typeof(string), typeof(bool)]);
+            if (load?.ReturnType != typeof(void) || load.IsStatic || F_NativeWrapper?.FieldType != native)
+                throw new MissingMethodException("PlayerKit load");
+            group.Add(load, nameof(PrefixLoadMediaEx), nameof(AfterLoad));
         });
         Group("fast_seek", "单次快进免防抖", group =>
             group.Add(AccessTools.Method(typeof(SeekBarTimerManager), "ScheduleSeek", [typeof(Action), typeof(bool)]),
                 nameof(PrefixScheduleSeek)));
         Group("stats_hud", "监控浮层与快捷键", group =>
         {
-            if (F_HudBorder?.FieldType != typeof(Border) || M_HudStart == null || M_HudStop == null)
+            if (F_HudBorder?.FieldType != typeof(Border) || M_HudStart?.ReturnType != typeof(void)
+                || M_HudStop?.ReturnType != typeof(void) || F_Down?.FieldType != typeof(double)
+                || F_Need?.FieldType != typeof(double) || F_StatsLock?.FieldType != typeof(object)
+                || F_BufferedSec?.FieldType != typeof(double))
                 throw new MissingFieldException("HUD");
             var stats = AccessTools.DeclaredMethod(player, "c", Type.EmptyTypes);
             if (stats?.ReturnType != typeof(string)) throw new MissingMethodException("HUD text");
@@ -151,10 +177,12 @@ public static class PlaybackCachePatches
         });
         Group("seekbar_buffer", "进度条预缓冲条", group =>
         {
-            if (!_eventsReady || F_SeekSlider?.FieldType != typeof(Slider) || F_StatsLock == null
+            if (!_eventsReady || F_SeekSlider?.FieldType != typeof(Slider) || F_StatsLock?.FieldType != typeof(object)
                 || F_BufferedSec?.FieldType != typeof(double) || F_SeekManager?.FieldType != typeof(SeekBarMediaManager)
                 || F_SeekPlayer?.FieldType != typeof(IMediaPlayer)) throw new MissingFieldException("SeekBar binding");
             _mNativeGetTime = AccessTools.DeclaredMethod(native, "P", Type.EmptyTypes);
+            if (_mNativeGetTime?.ReturnType != typeof(double) || _mNativeGetTime.IsStatic)
+                throw new MissingMethodException("PlayerKit clock");
             group.Add(AccessTools.Method(typeof(SeekBarMediaManager), "OnSeekBarPointerEvent", [typeof(bool)]),
                 nameof(PrefixOnSeekBarPointerEvent));
             group.Add(AccessTools.Constructor(typeof(SeekBar), Type.EmptyTypes), postfix: nameof(PostfixSeekBarCtor));

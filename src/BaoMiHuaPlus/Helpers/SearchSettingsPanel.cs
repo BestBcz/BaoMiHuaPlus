@@ -46,7 +46,53 @@ internal static class SearchSettingsPanel
 
         panel.Children.Add(Heading("在线影视资料"));
         var tmdb = Hint("");
-        panel.Children.Add(tmdb);
+        var test = new Button { Content = "测试 TMDB 连接" };
+        var response = Hint("");
+        response.IsTextSelectionEnabled = true;
+        response.Visibility = Visibility.Collapsed;
+        panel.Children.Add(Row(tmdb, test));
+        panel.Children.Add(response);
+        CancellationTokenSource? checking = null;
+        test.Click += async (_, _) =>
+        {
+            if (checking != null) { checking.Cancel(); return; }
+            using var attempt = new CancellationTokenSource();
+            checking = attempt;
+            string credential = cfg.TmdbApiKey ?? "";
+            response.Visibility = Visibility.Visible;
+            response.Text = "正在连接 TMDB…";
+            test.Content = "取消测试";
+            try
+            {
+                string result = await OnlineSearch.TestConnectionAsync(credential, attempt.Token);
+                if (!panel.IsLoaded || checking != attempt) return;
+                response.Text = credential == (cfg.TmdbApiKey ?? "") ? result : "凭据已变更，请重新测试。";
+            }
+            catch (OperationCanceledException) when (attempt.IsCancellationRequested)
+            {
+                if (panel.IsLoaded && checking == attempt) response.Text = "已取消测试。";
+            }
+            catch (Exception ex)
+            {
+                ModLog.Warn($"TMDB check failed ({ex.GetType().Name})");
+                if (panel.IsLoaded && checking == attempt) response.Text = "连接测试失败，请稍后重试。";
+            }
+            finally
+            {
+                if (checking == attempt)
+                {
+                    checking = null;
+                    test.Content = "测试 TMDB 连接";
+                }
+            }
+        };
+        panel.Unloaded += (_, _) =>
+        {
+            checking?.Cancel();
+            checking = null;
+            response.Visibility = Visibility.Collapsed;
+            test.Content = "测试 TMDB 连接";
+        };
         var attribution = new StackPanel { Spacing = 4 };
         var logo = new Image { Name = "BaoMiHuaPlusTmdbLogo", Width = 76, HorizontalAlignment = HorizontalAlignment.Left };
         AutomationProperties.SetName(logo, "TMDB");
@@ -60,14 +106,16 @@ internal static class SearchSettingsPanel
             bool folder = !string.IsNullOrEmpty(settings.DriveRoot);
             scope.Text = folder
                 ? $"只读匹配所选目录及子目录中的视频文件名。目录路径保存在本机，查询词不会发送给客户端。\n{settings.DriveRoot}"
-                : "客户端可见视频。查询词将发送给客户端，仅显示返回了文件路径的匹配项，覆盖范围取决于客户端。";
+                : "客户端可见视频。默认查文件名，可在搜索窗口勾选「关联作品」补查片名。仅显示有真实路径的视频。";
             reset.Visibility = folder ? Visibility.Visible : Visibility.Collapsed;
             remember.IsOn = settings.Remember;
             clear.IsEnabled = settings.Remember;
-            bool configured = !string.IsNullOrWhiteSpace(cfg.TmdbApiKey);
+            bool configured = OnlineSearch.CredentialError(cfg.TmdbApiKey) == null;
             tmdb.Text = configured
-                ? "复用「演员作品」中的 TMDB 凭据。发起在线查询时，搜索词会发送给 TMDB。"
-                : "如需在线查询，请在「演员作品」中配置 TMDB 凭据。";
+                ? "已配置。测试只验证凭据，主动查询时才发送关键词。"
+                : string.IsNullOrWhiteSpace(cfg.TmdbApiKey)
+                    ? "在「演员作品」中保存凭据后可在线搜索。未配置时只能测试连通性。"
+                    : "请在「演员作品」中检查 TMDB 凭据格式。";
             attribution.Visibility = configured ? Visibility.Visible : Visibility.Collapsed;
             // Only this visible section may request the public mark. The
             // attribution remains readable if images or the network are blocked.

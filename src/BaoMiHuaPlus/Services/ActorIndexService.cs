@@ -1,6 +1,4 @@
 using System.Collections.Concurrent;
-using System.Net.Http;
-using System.Net.Http.Headers;
 using System.Text.Json;
 using System.Text.Json.Serialization;
 using Filmly.Helpers;
@@ -601,11 +599,8 @@ public static class ActorIndexService
 
     public static async Task<(List<ActorWorkItem> items, string? error)> FetchTmdbCreditsAsync(string? personTmdbId, string actorName)
     {
-        string apiKey = ModConfig.Current.TmdbApiKey?.Trim() ?? string.Empty;
-        if (string.IsNullOrEmpty(apiKey))
-        {
-            return (new List<ActorWorkItem>(), "NO_KEY");
-        }
+        string apiKey = ModConfig.Current.TmdbApiKey;
+        if (OnlineSearch.CredentialError(apiKey) is { } error) return ([], error);
 
         string cacheKey = $"{personTmdbId}|{actorName}";
         if (TmdbCreditsCache.TryGetValue(cacheKey, out var cached))
@@ -620,54 +615,9 @@ public static class ActorIndexService
 
         try
         {
-            using var client = new FilmlyHttpClient { Timeout = TimeSpan.FromSeconds(15) };
-            bool isBearer = apiKey.Length > 50 || apiKey.StartsWith("eyJ", StringComparison.Ordinal);
-
-            HttpRequestMessage MakeReq(string pathAndQuery)
-            {
-                string sep = pathAndQuery.Contains('?') ? "&" : "?";
-                string fullUrl = isBearer
-                    ? $"https://api.themoviedb.org/3{pathAndQuery}"
-                    : $"https://api.themoviedb.org/3{pathAndQuery}{sep}api_key={Uri.EscapeDataString(apiKey)}";
-                var req = new HttpRequestMessage(HttpMethod.Get, fullUrl);
-                if (isBearer)
-                {
-                    req.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
-                }
-                req.Headers.Accept.Add(new MediaTypeWithQualityHeaderValue("application/json"));
-                return req;
-            }
-
-            string pid = personTmdbId?.Trim() ?? string.Empty;
-            if (string.IsNullOrEmpty(pid) && !string.IsNullOrWhiteSpace(actorName))
-            {
-                using var sReq = MakeReq($"/search/person?query={Uri.EscapeDataString(actorName)}&language=zh-CN");
-                using var sResp = await client.SendAsync(sReq).ConfigureAwait(false);
-                if (sResp.IsSuccessStatusCode)
-                {
-                    var sJson = await sResp.Content.ReadAsStringAsync().ConfigureAwait(false);
-                    using var sDoc = JsonDocument.Parse(sJson);
-                    if (sDoc.RootElement.TryGetProperty("results", out var arr) && arr.GetArrayLength() > 0)
-                    {
-                        pid = arr[0].GetProperty("id").GetInt64().ToString();
-                    }
-                }
-            }
-
-            if (string.IsNullOrEmpty(pid))
-            {
-                return (new List<ActorWorkItem>(), "未能匹配到该演员的 TMDB ID");
-            }
-
-            using var cReq = MakeReq($"/person/{Uri.EscapeDataString(pid)}/combined_credits?language=zh-CN");
-            using var cResp = await client.SendAsync(cReq).ConfigureAwait(false);
-            if (!cResp.IsSuccessStatusCode)
-            {
-                return (new List<ActorWorkItem>(), $"TMDB 接口返回 HTTP {(int)cResp.StatusCode}（请检查 API Key 是否正确）");
-            }
-
-            string cJson = await cResp.Content.ReadAsStringAsync().ConfigureAwait(false);
-            using var doc = JsonDocument.Parse(cJson);
+            var result = await OnlineSearch.ActorCreditsAsync(apiKey, personTmdbId, actorName).ConfigureAwait(false);
+            using var doc = result.Credits;
+            if (doc == null) return ([], result.Error);
 
             var map = new Dictionary<string, ActorWorkItem>(StringComparer.Ordinal);
 
@@ -749,8 +699,8 @@ public static class ActorIndexService
         }
         catch (Exception ex)
         {
-            ModLog.Warn($"FetchTmdbCreditsAsync failed: {ex.Message}");
-            return (new List<ActorWorkItem>(), $"请求 TMDB 失败：{ex.Message}");
+            ModLog.Warn($"FetchTmdbCreditsAsync failed ({ex.GetType().Name})");
+            return (new List<ActorWorkItem>(), "请求 TMDB 失败，请到「全局搜索」测试连接。");
         }
     }
 
