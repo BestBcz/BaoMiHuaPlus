@@ -50,6 +50,14 @@ public sealed class IndexedMedia
         partial |= analysis.FileCount == 0;
         bool keep = partial && previous is { Partial: false, Analysis: not null };
         Analysis = keep ? previous!.Analysis : analysis;
+        // A partial refresh can still confirm a new version or storage location.
+        if (keep && Analysis is { } old)
+            Analysis = old with
+            {
+                Storage = old.Storage | analysis.Storage,
+                Qualities = analysis.Qualities is { Length: > 0 } measured
+                    ? (old.Qualities ?? []).Union(measured).ToArray() : old.Qualities
+            };
         CheckedAt = keep ? previous!.CheckedAt : DateTimeOffset.UtcNow.ToUnixTimeSeconds();
         Partial = partial && !keep;
     }
@@ -159,6 +167,12 @@ public static class ActorIndexService
         }
     }
 
+    internal static IndexedMedia[] SearchSnapshot()
+    {
+        var store = GetStore();
+        lock (StoreLock) return store.Media.Values.ToArray();
+    }
+
     internal static LibraryEntry[] LibrarySnapshot()
     {
         var store = GetStore();
@@ -228,6 +242,8 @@ public static class ActorIndexService
                 {
                     if (c == null || string.IsNullOrWhiteSpace(c.name)) continue;
                     string ck = !string.IsNullOrWhiteSpace(c.tmdb_id) ? $"id:{c.tmdb_id}" : $"name:{c.name}";
+                    // A person can direct and act in the same series.
+                    ck += ":" + c.rule;
                     if (!crewDict.ContainsKey(ck))
                     {
                         crewDict[ck] = new IndexedCrew

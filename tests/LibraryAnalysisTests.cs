@@ -32,6 +32,19 @@ internal static partial class Program
               movie.Lines[0].Contains("疑似重复"), "movie groups distinct files and reports equal size plus matching metadata");
         Check(movie.Lines.All(line => !line.Contains("private-") && !line.Contains(token, StringComparison.OrdinalIgnoreCase)),
             "analysis excludes provider identifiers, paths and fingerprints");
+        var uhd = FileInfoForTest("ultra");
+        uhd.resolution_width = 3840;
+        uhd.resolution_height = 1600;
+        var measured = Movie(first, second, uhd, FileInfoForTest(""));
+        Check(measured.Qualities is { Length: 2 } labels && labels.Contains("1080p") && labels.Contains("4K") &&
+            Movie(FileInfoForTest(""), new() { id = "no-resolution" }).Qualities is { Length: 0 },
+            "movie quality labels are distinct and require both file identity and measured pixel dimensions");
+        var legacy = System.Text.Json.JsonSerializer.Deserialize<LibraryAnalysis>(
+            """{"FileCount":1,"Lines":["1920×1080"]}""");
+        var roundTrip = System.Text.Json.JsonSerializer.Deserialize<LibraryAnalysis>(
+            System.Text.Json.JsonSerializer.Serialize(measured));
+        Check(legacy is { FileCount: 1, Qualities: null } && roundTrip?.Qualities?.Contains("4K") == true,
+            "new measured qualities survive JSON reload while an older index remains readable and unclassified");
         Check(Movie(first, first, FileInfoForTest("", token)) is { FileCount: 1, VersionGroups: 0, DuplicateGroups: 0 },
             "repeated or unidentified file references do not inflate versions");
         Check(Movie(first, third, FileInfoForTest("x", token, 512), FileInfoForTest("y", "na"),
@@ -62,6 +75,10 @@ internal static partial class Program
               Analyze(Season(1, 5, Version(e1, e3), new Series.Versions())).MissingCount == 0,
             "specials, inconsistent totals, partial versions and missing metadata suppress gap warnings");
         var many = Enumerable.Range(1, 30).Select(i => Episode(i, FileInfoForTest(i.ToString()))).ToList();
+        var lateQuality = Analyze(Season(1, 31, Version([.. many, Episode(31, uhd)])));
+        Check(lateQuality.Lines.Length == 20 && lateQuality.Qualities?.Contains("4K") == true &&
+            !lateQuality.Lines.Any(line => line.Contains("3840")),
+            "episode quality index covers files beyond the visible summary limit");
         many.Add(Episode(32, first, second));
         var large = Analyze(Season(1, 32, Version(many.ToArray())));
         Check(large.FileCount == 32 && large.Lines.Length == 20 && large.Lines[^1].Contains("未展示") &&

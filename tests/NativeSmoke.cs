@@ -5,6 +5,7 @@ using System.Reflection;
 using System.Runtime.Loader;
 using BaoMiHuaPlus;
 using BaoMiHuaPlus.Patches;
+using BaoMiHuaPlus.Services;
 using Filmly.Helpers;
 using HarmonyLib;
 
@@ -15,11 +16,12 @@ internal static partial class Program
     {
         var host = typeof(NetDiskHelper).Assembly;
         Environment.SetEnvironmentVariable("PATH", path + ";" + Environment.GetEnvironmentVariable("PATH"));
-        var wrapper = host.GetType("a.ai", true)!;
-        var options = host.GetType("a.aI", true)!;
+        var wrapper = host.GetType("a.an", true)!;
+        var options = host.GetType("a.aN", true)!;
         var harmony = new Harmony("local.baomihua.native-tests");
         var load = wrapper.GetMethod("A", [typeof(string), typeof(string), typeof(string), typeof(bool)])!;
-        var seek = wrapper.GetMethod("A", [typeof(double), typeof(Action<bool>)])!;
+        Type[] seekArgs = [typeof(double), typeof(Action<bool>), typeof(bool)];
+        var seek = wrapper.GetMethod("A", seekArgs)!;
         var start = wrapper.GetMethod("D", Type.EmptyTypes)!;
         var clock = wrapper.GetMethod("P", Type.EmptyTypes)!;
         var create = wrapper.GetMethod("A", [options])!;
@@ -31,6 +33,7 @@ internal static partial class Program
         if (variant == "current")
         {
             PlaybackCachePatches.Install(harmony, host);
+            Check(!PatchHealthTracker.HasFailures, "native playback hooks");
         }
         else if (variant != "stock")
         {
@@ -52,8 +55,9 @@ internal static partial class Program
             Set("A", 2); Set("a", 8); Set("B", 120); Set("b", true); Set("D", true); Set("A", 15000000L);
             using var player = (IDisposable)create.Invoke(null, [opt])!;
             int Option(string field) => (int)AccessTools.Field(options, field).GetValue(opt)!;
-            Check(Option("VJ") == (variant is "current" or "stock" ? 2 : 1)
-                && Option("Vj") == 8 && Option("VK") == (variant == "stock" ? 120 : 300), "actual native options");
+            Check(Option("vJ") == (variant is "current" or "stock" ? 2 : 1)
+                && Option("vj") == 8
+                && Option("vK") == (variant == "stock" ? 120 : 300), "actual native options");
             double Position() => (double)clock.Invoke(player, null)!;
             var sw = Stopwatch.StartNew();
             load.Invoke(player, [Path.GetFullPath(Path.Combine(dir, codec)), null, null, false]);
@@ -61,7 +65,7 @@ internal static partial class Program
             bool advanced = SpinWait.SpinUntil(() => Position() > 0.05, 10000);
             Console.WriteLine($"{variant} {codec} first clock >50ms at {sw.ElapsedMilliseconds} ms, pos={Position()}");
             Check(advanced, codec + " clock advances");
-            var tracks = wrapper.GetProperty("DAY")!.GetValue(player)!;
+            var tracks = wrapper.GetProperty("DGQ")!.GetValue(player)!;
             int Count(string method) => ((IEnumerable)tracks.GetType().GetMethod(method, Type.EmptyTypes)!.Invoke(tracks, null)!).Cast<object>().Count();
             Check(Count("A") == 2 && Count("a") >= 1, "video with two audio tracks");
             tracks.GetType().GetMethod("A", [typeof(string), typeof(bool)])!.Invoke(tracks,
@@ -70,7 +74,7 @@ internal static partial class Program
             sw.Restart();
             var completion = new TaskCompletionSource<bool>(TaskCreationOptions.RunContinuationsAsynchronously);
             Action<bool> callback = ok => { Console.WriteLine($"native seek callback at {sw.ElapsedMilliseconds} ms"); completion.TrySetResult(ok); };
-            seek.Invoke(player, [4.0, callback]);
+            seek.Invoke(player, [4.0, callback, seek.GetParameters()[2].DefaultValue]);
             Check(completion.Task.Wait(6000) && completion.Task.Result, "native seek completion");
             Check(SpinWait.SpinUntil(() => Position() is > 4.05 and < 6, 6000), "seek clock advances past 4s");
             Console.WriteLine($"seek clock at {sw.ElapsedMilliseconds} ms");

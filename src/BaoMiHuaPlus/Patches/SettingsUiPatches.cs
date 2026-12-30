@@ -19,9 +19,15 @@ namespace BaoMiHuaPlus.Patches;
 
 public static class SettingsUiPatches
 {
-    private static readonly FieldInfo? F_ScrollViewer = AccessTools.Field(typeof(SettingsPage), "Mm");
-    private static readonly FieldInfo? F_AboutExpander = AccessTools.Field(typeof(SettingsPage), "Mr");
-    private static readonly FieldInfo? F_HwAccelSwitch = AccessTools.Field(typeof(SettingsPage), "MT");
+    private static readonly FieldInfo? F_ScrollViewer = SettingsField<ScrollViewer>("MN");
+    private static readonly FieldInfo? F_AboutExpander = SettingsField<Expander>("MS");
+    private static readonly FieldInfo? F_HwAccelSwitch = SettingsField<ToggleSwitch>("MU");
+
+    private static FieldInfo? SettingsField<T>(string name)
+    {
+        var field = AccessTools.DeclaredField(typeof(SettingsPage), name);
+        return field is { IsStatic: false } && field.FieldType == typeof(T) ? field : null;
+    }
 
     public static void Install(Harmony harmony)
     {
@@ -32,7 +38,9 @@ public static class SettingsUiPatches
             return;
         }
         harmony.Patch(ctor, postfix: new HarmonyMethod(typeof(SettingsUiPatches), nameof(PostfixSettingsPageCtor)));
-        PatchHealthTracker.Record("settings_ui", "设置页增强面板", true, criticalUi: true);
+        bool anchors = F_ScrollViewer != null && F_AboutExpander != null;
+        PatchHealthTracker.Record("settings_ui", "设置页增强面板", anchors,
+            anchors ? "" : "SettingsPage ScrollViewer/Expander binding", criticalUi: true);
     }
 
     private static void PostfixSettingsPageCtor(SettingsPage __instance)
@@ -73,8 +81,8 @@ public static class SettingsUiPatches
     {
         var sv = F_ScrollViewer?.GetValue(page) as ScrollViewer;
 
-        DependencyObject? anchor = (F_AboutExpander?.GetValue(page) as DependencyObject)
-                                ?? (F_HwAccelSwitch?.GetValue(page) as DependencyObject);
+        DependencyObject? anchor = (DependencyObject?)(F_AboutExpander?.GetValue(page) as Expander)
+                                ?? (F_HwAccelSwitch?.GetValue(page) as ToggleSwitch);
         if (anchor != null)
         {
             StackPanel? topVerticalSp = null;
@@ -178,7 +186,7 @@ public static class SettingsUiPatches
             expander.MinHeight = 64;
         }
 
-        // --- Expander Header (matches native "网易爆米花 / 版本 1.2.6" row) ---
+        // --- Expander Header (matches native "网易爆米花 / 版本 1.2.8" row) ---
         var headerGrid = new Grid
         {
             ColumnSpacing = 14,

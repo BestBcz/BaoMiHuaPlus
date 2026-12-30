@@ -141,7 +141,7 @@ internal sealed class SmartSkipPolicy
         // or resuming in the first second of an outro must not count as entry.
         if (_unmarkedFrom is not double from || from >= marker.Start) return false;
 
-        // 1.2.6 uses whole seconds: intro requires elapsed > 0, outro requires
+        // The host uses whole seconds: intro requires elapsed > 0, outro requires
         // remaining < relative_end. Measure UI latency from eligibility, not
         // from the marker. At half speed these can be two wall seconds apart.
         double eligible = marker.Part == SkipPart.Intro ? Math.Max(1, marker.Start) : marker.Start + 1;

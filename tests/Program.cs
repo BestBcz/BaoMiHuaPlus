@@ -61,6 +61,7 @@ internal static partial class Program
         PosterBadgePatches.Install(harmony);
         PosterLayoutPatches.Install(harmony);
         ActorFilmographyPatches.Install(harmony);
+        LibrarySearchPatches.Install(harmony);
         ThemeSurfacePatches.Install(harmony);
         SettingsUiPatches.Install(harmony);
         UpdateBannerPatches.Install(harmony);
@@ -82,6 +83,8 @@ internal static partial class Program
         PosterDataTests();
         PosterLayoutTests();
         LibraryAnalysisTests();
+        SearchMatcherTests();
+        LibrarySearchTests();
         await LibraryCatalogTests();
         await LibraryPerformanceTests();
         TestPosterHandlers();
@@ -92,6 +95,7 @@ internal static partial class Program
         TestMetrics();
         PlaybackRefreshTests();
         await TestPreparation();
+        await OriginalPreparationTests();
         await TestsOnDisk();
         await TestPosters();
     }

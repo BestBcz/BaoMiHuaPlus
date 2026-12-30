@@ -854,7 +854,7 @@ public static class UpdateService
                 sha256 = await TryFetchChecksumAsync(checksumUrl, assetName, ct) ?? string.Empty;
             }
 
-            // Fallback: parse "bmh1.2.6" from assetName if manifest was not present
+            // Fallback: parse "bmh1.2.8" from assetName if manifest was not present
             if (supportedHosts.Count == 0 && !string.IsNullOrEmpty(assetName))
             {
                 var bmhMatch = Regex.Match(assetName, @"bmh(\d+\.\d+\.\d+)", RegexOptions.IgnoreCase);

@@ -1,5 +1,13 @@
 # BaoMiHua+ 验证记录
 
+## v1.7.0 片名搜索与爆米花 1.2.8 兼容性
+
+- SearchMatcherTests 和 LibrarySearchTests 覆盖拼音、容错、多词、条件语法、来源标签、同名电影和剧集、评分排序、跨版本画质摘要以及最近搜索的开关与持久化。
+- 在原生侧栏测试 Ctrl+K 和中文输入法，未确认候选时保持输入，选定联想项应只触发一次原生详情导航。快速换词和按 Esc 后不得重开旧建议。
+- 在原搜索结果页核对「媒体库」与「其他」分别发起查询。测试评分排序、4K 筛选、翻页、加载更多及超时重试。交替切换窄窗口和深浅主题，检查输入框、弹层和结果卡。
+- 1.2.8 的播放与缓存绑定通过实际客户端程序集核对。原画计时测试需要 TestPreparation 先隔离无法在控制台构造的 WinUI 音轨。下方旧版记录仅供历史对照。
+
+
 测试进程使用独立配置和临时目录。测试工具、测试数据及官方程序集均不随插件分发。
 
 ## v1.6.0 海报信息与显示开关
@@ -138,7 +146,7 @@ Release 构建通过，78 项回归检查通过。使用下文的四组本地样
 ```powershell
 dotnet run --project tests\BaoMiHuaPlus.Tests.csproj -c Release
 .\tests\New-Fixtures.ps1 -Ffmpeg ffmpeg
-foreach ($variant in 'stock','BaoMiHuaPlus-v1.2.0-bmh1.2.6.zip','current') {
+foreach ($variant in 'stock','current') {
     .\tests\bin\Release\net8.0\BaoMiHuaPlus.Tests.exe --native tests\bin\fixtures $variant
     if ($LASTEXITCODE -ne 0) { throw "Failed $variant" }
 }

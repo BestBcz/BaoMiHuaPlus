@@ -42,15 +42,7 @@ internal sealed class LibraryDialog
             try { await ThemeUiHelper.ShowDialogAsync(browser._dialog); }
             finally { root.Changed -= Resize; }
             if (browser._selected is not { } entry || !page.IsLoaded) return;
-            var file = new NtHelperRecord.Base_File_Info();
-            if (entry.Type == 2)
-                ShellPage.ShellNavigateToPage(page, typeof(FilmVideoDetailViewModel).FullName!,
-                    new FilmImageFileInfo(entry.Label, entry.Poster, entry.Id, entry.Year, entry.Vote, file),
-                    isNavigateNoCheck: true);
-            else
-                ShellPage.ShellNavigateToPage(page, typeof(TVSeriesVideoDetailViewModel).FullName!,
-                    new TVSeriesImageFileInfo(entry.Label, entry.Poster, entry.Id, entry.Year, entry.Vote, file),
-                    isNavigateNoCheck: true);
+            OpenEntry(page, entry);
         }
         catch (Exception ex)
         {
@@ -58,6 +50,19 @@ internal sealed class LibraryDialog
             if (page.XamlRoot != null)
                 await UpdateUiHelper.ShowSimpleDialogAsync(page.XamlRoot, "媒体库", "暂时无法打开，请检查本地索引或重新扫描。");
         }
+    }
+
+    internal static void OpenEntry(Page page, LibraryEntry entry, NtHelperRecord.Base_File_Info? source = null)
+    {
+        var file = source ?? new NtHelperRecord.Base_File_Info();
+        if (entry.Type == 2)
+            ShellPage.ShellNavigateToPage(page, typeof(FilmVideoDetailViewModel).FullName!,
+                new FilmImageFileInfo(entry.Label, entry.Poster, entry.Id, entry.Year, entry.Vote, file),
+                isNavigateNoCheck: true);
+        else
+            ShellPage.ShellNavigateToPage(page, typeof(TVSeriesVideoDetailViewModel).FullName!,
+                new TVSeriesImageFileInfo(entry.Label, entry.Poster, entry.Id, entry.Year, entry.Vote, file),
+                isNavigateNoCheck: true);
     }
 
     private LibraryDialog(XamlRoot root)

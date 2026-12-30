@@ -237,7 +237,7 @@ internal static class PosterBadgePatches
             _progress = null;
         }
 
-        // In both 1.2.6 templates row 0 holds the poster, followed by the title.
+        // In both templates row 0 holds the poster, followed by the title.
         // Leave the host's rating visible at bottom right.
         private void UpdateBadge(ref Border? badge, Grid? root, string text, bool progress)
         {

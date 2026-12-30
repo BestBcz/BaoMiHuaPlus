@@ -22,11 +22,18 @@ namespace BaoMiHuaPlus.Patches;
 
 public static class ActorFilmographyPatches
 {
-    private static readonly FieldInfo? F_FilmActorListBox = AccessTools.Field(typeof(FilmVideoDetailPage), "GV");
-    private static readonly FieldInfo? F_FilmDetailData = AccessTools.Field(typeof(FilmVideoDetailPage), "GJ");
+    private static readonly FieldInfo? F_FilmActorListBox = DetailField<FilmVideoDetailPage, ListBox>("Gv");
+    private static readonly FieldInfo? F_FilmDetailData =
+        DetailField<FilmVideoDetailPage, NtHelperRecord.Movies_Detail_RES.Data>("Gj");
+    private static readonly FieldInfo? F_TvActorListBox = DetailField<TVSeriesVideoDetailPage, ListBox>("nQ");
+    private static readonly FieldInfo? F_TvDetailData =
+        DetailField<TVSeriesVideoDetailPage, NtHelperRecord.TVSeries_Detail_RES.Data>("NV");
 
-    private static readonly FieldInfo? F_TvActorListBox = AccessTools.Field(typeof(TVSeriesVideoDetailPage), "np");
-    private static readonly FieldInfo? F_TvDetailData = AccessTools.Field(typeof(TVSeriesVideoDetailPage), "Nu");
+    private static FieldInfo? DetailField<TPage, TValue>(string name)
+    {
+        var field = AccessTools.DeclaredField(typeof(TPage), name);
+        return field is { IsStatic: false } && field.FieldType == typeof(TValue) ? field : null;
+    }
 
     private static bool _dialogOpen;
 
@@ -640,7 +647,7 @@ public static class ActorFilmographyPatches
         }
     }
 
-    private static async Task LoadPosterThumbAsync(Image img, string url, ImageCacheService.ImageCacheType cacheType)
+    internal static async Task LoadPosterThumbAsync(Image img, string url, ImageCacheService.ImageCacheType cacheType)
     {
         try
         {

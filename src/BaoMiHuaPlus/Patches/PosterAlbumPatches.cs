@@ -8,7 +8,7 @@ using Album = Filmly.Helpers.NtHelperRecord.Albums_RES;
 
 namespace BaoMiHuaPlus.Patches;
 
-// The 1.2.6 album pages create a new, empty Base_File_Info for every item.
+// The album pages create a new, empty Base_File_Info for every item.
 // Associate the response with that specific image, without rewriting the
 // playback object or sharing data across different copies of a title.
 internal static class PosterAlbumPatches

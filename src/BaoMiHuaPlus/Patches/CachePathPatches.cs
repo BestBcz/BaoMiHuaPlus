@@ -9,25 +9,30 @@ public static class CachePathPatches
 {
     private static WeakReference<ImageCacheService>? _imageCacheSvcRef;
 
-    private static readonly FieldInfo? F_Root = AccessTools.Field(typeof(ImageCacheService), "tS");
-    private static readonly FieldInfo? F_Recent = AccessTools.Field(typeof(ImageCacheService), "ts");
-    private static readonly FieldInfo? F_Emby = AccessTools.Field(typeof(ImageCacheService), "tT");
-    private static readonly FieldInfo? F_Jellyfin = AccessTools.Field(typeof(ImageCacheService), "tt");
-    private static readonly FieldInfo? F_Fnos = AccessTools.Field(typeof(ImageCacheService), "tU");
-    private static readonly FieldInfo? F_Film = AccessTools.Field(typeof(ImageCacheService), "tu");
-    private static readonly FieldInfo? F_TVSeries = AccessTools.Field(typeof(ImageCacheService), "tV");
-    private static readonly FieldInfo? F_TVFilmCover = AccessTools.Field(typeof(ImageCacheService), "tv");
-    private static readonly FieldInfo? F_ActorHead = AccessTools.Field(typeof(ImageCacheService), "tW");
-    private static readonly FieldInfo? F_SeasonEp = AccessTools.Field(typeof(ImageCacheService), "tw");
-    private static readonly FieldInfo? F_Others = AccessTools.Field(typeof(ImageCacheService), "tX");
-    private static readonly FieldInfo? F_DirMap = AccessTools.Field(typeof(ImageCacheService), "Ui");
-    private static readonly FieldInfo? F_UrlMap = AccessTools.Field(typeof(ImageCacheService), "Uj");
-    private static readonly FieldInfo? F_FailMap = AccessTools.Field(typeof(ImageCacheService), "UE");
+    private static readonly FieldInfo? F_Root = AccessTools.DeclaredField(typeof(ImageCacheService), "Ua");
+    private static readonly FieldInfo? F_Recent = AccessTools.DeclaredField(typeof(ImageCacheService), "UB");
+    private static readonly FieldInfo? F_Emby = AccessTools.DeclaredField(typeof(ImageCacheService), "Ub");
+    private static readonly FieldInfo? F_Jellyfin = AccessTools.DeclaredField(typeof(ImageCacheService), "UC");
+    private static readonly FieldInfo? F_Fnos = AccessTools.DeclaredField(typeof(ImageCacheService), "Uc");
+    private static readonly FieldInfo? F_Film = AccessTools.DeclaredField(typeof(ImageCacheService), "UD");
+    private static readonly FieldInfo? F_TVSeries = AccessTools.DeclaredField(typeof(ImageCacheService), "Ud");
+    private static readonly FieldInfo? F_TVFilmCover = AccessTools.DeclaredField(typeof(ImageCacheService), "UE");
+    private static readonly FieldInfo? F_ActorHead = AccessTools.DeclaredField(typeof(ImageCacheService), "Ue");
+    private static readonly FieldInfo? F_SeasonEp = AccessTools.DeclaredField(typeof(ImageCacheService), "UF");
+    private static readonly FieldInfo? F_Others = AccessTools.DeclaredField(typeof(ImageCacheService), "Uf");
+    private static readonly FieldInfo? F_DirMap = AccessTools.DeclaredField(typeof(ImageCacheService), "UR");
+    private static readonly FieldInfo? F_UrlMap = AccessTools.DeclaredField(typeof(ImageCacheService), "US");
+    private static readonly FieldInfo? F_FailMap = AccessTools.DeclaredField(typeof(ImageCacheService), "Um");
 
     public static void Install(Harmony harmony)
     {
         var ctor = AccessTools.Constructor(typeof(ImageCacheService), Type.EmptyTypes);
-        bool fieldsOk = F_Root != null && F_DirMap != null;
+        bool fieldsOk = typeof(ImageCacheService).Assembly.GetName().Version == new Version(1, 2, 8, 0) &&
+            new[] { F_Root, F_Recent, F_Emby, F_Jellyfin, F_Fnos, F_Film, F_TVSeries, F_TVFilmCover, F_ActorHead,
+                F_SeasonEp, F_Others }.All(f => f is { IsStatic: false } && f.FieldType == typeof(string)) &&
+            F_DirMap?.FieldType == typeof(Dictionary<ImageCacheService.ImageCacheType, string>) &&
+            F_UrlMap?.FieldType == typeof(Dictionary<string, string>) && F_FailMap != null &&
+            typeof(System.Collections.IDictionary).IsAssignableFrom(F_FailMap.FieldType);
         if (ctor == null || !fieldsOk)
         {
             PatchHealthTracker.Record("cache_path", "缓存目录重定向", false, $"ctor={ctor != null}, fields={fieldsOk}");

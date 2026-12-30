@@ -16,14 +16,15 @@ using Windows.UI.ViewManagement;
 
 namespace BaoMiHuaPlus.Patches;
 
-// 1.2.6 uses fixed light colors on these four native pages. Never recolor a shared app brush.
+// The client still uses fixed light colors on native pages. Never recolor a shared app brush.
 internal static class ThemeSurfacePatches
 {
     internal enum Surface { Shell, Settings, Detail }
 
     public static void Install(Harmony harmony)
     {
-        foreach (var type in new[] { typeof(ShellPage), typeof(SettingsPage), typeof(FilmVideoDetailPage), typeof(TVSeriesVideoDetailPage) })
+        foreach (var type in new[] { typeof(ShellPage), typeof(SettingsPage), typeof(FilmVideoDetailPage),
+            typeof(TVSeriesVideoDetailPage), typeof(OtherVideoDetailPage) })
         {
             PatchGroup.Install(harmony, typeof(ThemeSurfacePatches), "theme_" + type.Name, "深色适配 " + type.Name, group =>
             {
@@ -162,11 +163,8 @@ internal static class ThemeSurfacePatches
                 if (node is ImageIcon { Source: SvgImageSource { UriSource: { } uri } } icon
                     && uri.Scheme == "ms-appx" && uri.AbsolutePath.StartsWith("/Assets/shellpage/", StringComparison.OrdinalIgnoreCase)
                     && _watched.Add(icon)) _ = TintIconAsync(icon, uri, _generation);
-                if (node is AutoSuggestBox { Name: "NavViewSearchBox" } search)
-                {
-                    Set(search, Control.BackgroundProperty, new SolidColorBrush(Rgb(48, 55, 64)));
-                    Set(search, Control.ForegroundProperty, new SolidColorBrush(Rgb(241, 244, 248)));
-                }
+                // The search template owns its theme, including the delayed pane and popup.
+                if (node is AutoSuggestBox { Name: "NavViewSearchBox" }) return;
             }
             else if (surface == Surface.Detail)
             {

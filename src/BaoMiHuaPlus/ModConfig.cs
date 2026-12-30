@@ -64,6 +64,8 @@ public sealed class ModConfig
     public bool FixPosterWall { get; set; } = true;
     public PosterWallSettings PosterWall { get; set; } = new();
     [JsonInclude]
+    internal SearchPreferences Search { get; private set; } = new();
+    [JsonInclude]
     internal Dictionary<string, LibraryFavorite> LibraryFavorites { get; private set; } = new();
     public bool EnableActorFilmography { get; set; } = true;
     public string TmdbApiKey { get; set; } = string.Empty;
@@ -164,6 +166,7 @@ public sealed class ModConfig
         SmartSkip.Sanitize();
         PosterWall ??= new();
         PosterWall.Sanitize();
+        Search = (Search ?? new()).Normalize();
         LibraryFavorites ??= new();
         foreach (var (key, mark) in LibraryFavorites.ToArray())
             if (!LibraryCatalog.ValidKey(key) || mark is not { IsValid: true }) LibraryFavorites.Remove(key);
@@ -188,6 +191,18 @@ public sealed class ModConfig
     internal Dictionary<string, LibraryFavorite> FavoriteSnapshot()
     {
         lock (_lock) return new(LibraryFavorites, StringComparer.Ordinal);
+    }
+
+    internal bool TrySaveSearch(SearchPreferences value)
+    {
+        lock (_lock)
+        {
+            var previous = Search;
+            Search = value.Normalize();
+            if (TrySave()) return true;
+            Search = previous;
+            return false;
+        }
     }
 
     internal bool TrySetFavorite(string key, LibraryFavorite? value)

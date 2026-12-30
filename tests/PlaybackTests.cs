@@ -13,8 +13,50 @@ using ModelResult = (bool Success, string? Message, Filmly.ViewModels.MediaViewM
 
 internal static partial class Program
 {
+    private static MediaPlayerKitPlayer DetachedPlayer()
+    {
+        var player = (MediaPlayerKitPlayer)RuntimeHelpers.GetUninitializedObject(typeof(MediaPlayerKitPlayer));
+        GC.SuppressFinalize(player);
+        return player;
+    }
+
+    // Exercise real host option accessors and the installed bindings without
+    // constructing a WinUI player, creating a native decoder or opening media.
+    private static void TestPlaybackBindings()
+    {
+        var playerType = typeof(MediaPlayerKitPlayer);
+        var hooks = typeof(PlaybackCachePatches);
+        var options = playerType.Assembly.GetType("a.aN", true)!;
+        var values = RuntimeHelpers.GetUninitializedObject(options);
+        object?[] create = [values, null];
+        AccessTools.Method(hooks, "PrefixCreateNativePlayer").Invoke(null, create);
+        int Read(string name) => (int)AccessTools.DeclaredMethod(options, name, Type.EmptyTypes).Invoke(values, null)!;
+        Check(create[1] is BufferPolicy policy && policy == ModConfig.Current.Buffer &&
+            (Read("A"), Read("a"), Read("B")) == (policy.Min, policy.Resume, policy.Max),
+            "native option getters see minimum, resume and maximum seconds in the correct slots");
+
+        var player = DetachedPlayer();
+        void Set(string name, object value) =>
+            AccessTools.DeclaredField(playerType, name).SetValue(player, value);
+        Set("baS", new object());
+        Set("bat", 3_000_000d);
+        Set("baU", 1_500_000d);
+        Set("baV", 32.5d);
+        var sample = ((double, double, double))AccessTools.Method(hooks, "Sample").Invoke(null, [player])!;
+        Check(sample == (3_000_000d, 1_500_000d, 32.5d), "network sample separates download, required rate and buffered seconds");
+        bool CanDowngrade(bool software)
+        {
+            Set("bae", software);
+            object?[] args = [player, null];
+            AccessTools.Method(hooks, "BeforeDowngrade").Invoke(null, args);
+            return (bool)args[1]!;
+        }
+        Check(CanDowngrade(false) && !CanDowngrade(true), "only hardware playback is eligible for fallback");
+    }
+
     private static void TestPolicy()
     {
+        TestPlaybackBindings();
         var timer = RuntimeHelpers.GetUninitializedObject(typeof(Filmly.Controls.Managers.SeekBarTimerManager));
         var schedule = AccessTools.Method(typeof(PlaybackCachePatches), "PrefixScheduleSeek");
         bool Debounce()
@@ -123,9 +165,11 @@ internal static partial class Program
     }
 
     [MethodImpl(MethodImplOptions.NoInlining)]
-    private static async Task<ModelResult> Prepare(PlayRelatedInfo info)
+    private static Task<ModelResult> Prepare(PlayRelatedInfo info) => PrepareOriginal(info);
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static async Task<ModelResult> PrepareOriginal(PlayRelatedInfo info)
     {
-        AccessTools.Method(typeof(PreparationPatches), "AddressReady").Invoke(null, [info]);
         var first = Fetch(new(), info);
         await Task.Yield();
         var second = Fetch(new(), info);
@@ -151,12 +195,13 @@ internal static partial class Program
     // Exercise the same native load prefix as the real hook without sending a network request.
     private static bool Load(PlaybackItem item, bool native = false)
     {
-        var player = (MediaPlayerKitPlayer)RuntimeHelpers.GetUninitializedObject(typeof(MediaPlayerKitPlayer));
-        var nativeField = AccessTools.Field(typeof(MediaPlayerKitPlayer), "BxT");
+        var player = DetachedPlayer();
+        var nativeField = AccessTools.Field(typeof(MediaPlayerKitPlayer), "baD");
         var wrapper = RuntimeHelpers.GetUninitializedObject(nativeField.FieldType);
         GC.SuppressFinalize(wrapper);
         nativeField.SetValue(player, wrapper);
-        AccessTools.Field(typeof(MediaPlayerKitPlayer), "BYB").SetValue(player, item);
+        AccessTools.Field(typeof(MediaPlayerKitPlayer), "bal").SetValue(player, item);
+        Check(ReferenceEquals(player.CurPlaybackItem, item), "load prefix uses the active playback item");
         var hooks = typeof(PlaybackCachePatches);
         AccessTools.Method(hooks, "PostfixPlayerCtor").Invoke(null, [player]);
         AccessTools.Method(hooks, "BeforePlay").Invoke(null, [player]);
@@ -173,6 +218,9 @@ internal static partial class Program
         void Hook(string name, string before, string after) => h.Patch(AccessTools.Method(typeof(Program), name),
             new HarmonyMethod(typeof(PreparationPatches), before), new HarmonyMethod(typeof(PreparationPatches), after));
         Hook(nameof(Prepare), "Begin", "End");
+        Hook(nameof(PrepareOriginal), "BeginOriginal", "EndOriginal");
+        h.Patch(AccessTools.Method(typeof(Program), nameof(Fetch)),
+            prefix: new HarmonyMethod(typeof(PreparationPatches), "MarkOriginalSubtitles"));
         Hook(nameof(Fetch), "BeforeSubtitles", "AfterSubtitles");
         Hook(nameof(Retry), "BeginPlay", "EndPlay");
         var info = (PlayRelatedInfo)RuntimeHelpers.GetUninitializedObject(typeof(PlayRelatedInfo));
